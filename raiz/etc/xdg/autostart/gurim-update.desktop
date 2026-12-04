@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Gurim Update — verificação diária (só avisa, nunca instala)
+Exec=gurim-update --verificar
+OnlyShowIn=KDE;
+NoDisplay=true

@@ -1,0 +1,38 @@
+#!/bin/bash
+# Gurim Update — parte que roda como root (via pkexec).
+#   gurim-update-instalar --apt pacote...   atualiza só esses pacotes do sistema (já instalados),
+#                                           sem nunca remover nada e mantendo as configurações locais
+#   gurim-update-instalar arquivo.deb...    instala .deb já baixados e conferidos pelo gurim-update;
+#                                           só aceita pacotes da lista de apps do Gurim
+set -euo pipefail
+LISTA=/usr/share/gurim/update/apps.json
+# Versão portátil (AppImage/executável): a lista vem junto, em ../share a partir deste arquivo
+[[ $(dirname "$(readlink -f "$0")") == /usr/libexec ]] || LISTA=$(dirname "$(readlink -f "$0")")/../share/gurim/update/apps.json
+CACHE=/var/cache/gurim-update
+(( $# )) || { echo "nenhum pacote informado" >&2; exit 2; }
+export DEBIAN_FRONTEND=noninteractive
+
+if [[ $1 == --apt ]]; then
+    shift
+    (( $# )) || { echo "nenhum pacote informado" >&2; exit 2; }
+    for p in "$@"; do
+        [[ $p =~ ^[a-z0-9][a-z0-9+.-]*$ ]] || { echo "nome de pacote inválido: $p" >&2; exit 2; }
+    done
+    exec apt-get install -y -q --only-upgrade --no-remove \
+        -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+        -o APT::Status-Fd=1 -o Dpkg::Use-Pty=0 "$@" </dev/null
+fi
+
+install -d -m 700 "$CACHE"
+permitidos=$(python3 -c 'import json,sys; print("\n".join(a["pacote"] for a in json.load(open(sys.argv[1])) if a.get("repo")))' "$LISTA")
+copias=()
+for deb in "$@"; do
+    [[ -f $deb && $deb == *.deb ]] || { echo "arquivo inválido: $deb" >&2; exit 2; }
+    destino=$CACHE/$(basename "$deb")
+    install -m 644 "$deb" "$destino"   # cópia própria: o original pode mudar depois
+    pacote=$(dpkg-deb -f "$destino" Package)
+    grep -qxF "$pacote" <<<"$permitidos" || { echo "pacote não permitido: $pacote" >&2; exit 3; }
+    copias+=("$destino")
+done
+apt-get install -y -q --no-install-recommends "${copias[@]}" </dev/null
+rm -f "${copias[@]}"

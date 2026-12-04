@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Gurim Update
+GenericName=Atualizações
+Comment=Atualizações do sistema, do Plasma, dos apps Flatpak e dos apps do Gurim, com o risco de cada uma
+Exec=gurim-update
+Icon=system-software-update
+Terminal=false
+Categories=System;Settings;PackageManager;
+Keywords=atualizar;atualizações;update;upgrade;sistema;plasma;kernel;flatpak;github;gurim;
