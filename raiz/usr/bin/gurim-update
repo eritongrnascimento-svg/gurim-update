@@ -26,7 +26,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSAO = "1.0.0"
+VERSAO = "1.0.1"
 # Instalado (.deb ou Gurim OS): tudo em /usr. Portátil (AppImage ou executável): tudo ao lado deste arquivo,
 # em <pasta>/usr; as partes que rodam como root vão para ~/.cache, porque o root não lê dentro do AppImage.
 RAIZ_APP = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -237,6 +237,26 @@ def soma_esperada(release, asset):
     return None
 
 
+# Pacote .deb → o mesmo app em Flatpak (reinstalado pela loja, ele conta como "voltou")
+EQUIVALENTES_FLATPAK = {
+    "google-chrome-stable": "com.google.Chrome", "microsoft-edge-stable": "com.microsoft.Edge",
+    "brave-browser": "com.brave.Browser", "obs-studio": "com.obsproject.Studio", "gimp": "org.gimp.GIMP",
+    "steam-installer": "com.valvesoftware.Steam", "steam": "com.valvesoftware.Steam", "vlc": "org.videolan.VLC",
+    "code": "com.visualstudio.code", "discord": "com.discordapp.Discord", "spotify-client": "com.spotify.Client",
+    "telegram-desktop": "org.telegram.desktop", "inkscape": "org.inkscape.Inkscape", "kdenlive": "org.kde.kdenlive",
+    "libreoffice": "org.libreoffice.LibreOffice", "thunderbird": "org.mozilla.Thunderbird",
+}
+DISPENSADOS = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+                           "gurim", "update-dispensados")
+
+
+def dispensar(pacotes):
+    """Some do aviso o que você não quer de volta (só para este usuário; nada é instalado nem removido)."""
+    os.makedirs(os.path.dirname(DISPENSADOS), exist_ok=True)
+    with open(DISPENSADOS, "a", encoding="utf-8") as f:
+        f.write("".join(p + "\n" for p in pacotes))
+
+
 def ler_pendentes():
     """Pacotes que o gurim-atualizar-sistema não conseguiu reinstalar depois de uma atualização por ISO."""
     try:
@@ -248,7 +268,18 @@ def ler_pendentes():
         return []
     r = subprocess.run(["dpkg-query", "-W", "-f=${Package} ${Status}\n", *lista], capture_output=True, text=True)
     instalados = {l.split()[0] for l in r.stdout.splitlines() if l.endswith("ok installed")}
-    return [p for p in lista if p not in instalados]   # o que você já reinstalou à mão não aparece
+    flatpaks = set()
+    if shutil.which("flatpak") and any(p in EQUIVALENTES_FLATPAK for p in lista):
+        f = subprocess.run(["flatpak", "list", "--app", "--columns=application"], capture_output=True, text=True)
+        flatpaks = set(f.stdout.split())
+    try:
+        with open(DISPENSADOS, encoding="utf-8") as f:
+            dispensados = set(f.read().split())
+    except OSError:
+        dispensados = set()
+    # o que você já reinstalou (pelo apt ou como Flatpak) ou dispensou não aparece
+    return [p for p in lista if p not in instalados and p not in dispensados
+            and EQUIVALENTES_FLATPAK.get(p) not in flatpaks]
 
 
 def carregar_apps():
@@ -647,9 +678,15 @@ def janela():
                 card.pack_start(rotulo(f"{len(pendentes)} programa(s) da versão anterior ainda não voltaram",
                                        "gu-aviso"), False, False, 0)
                 card.pack_start(rotulo(" ".join(pendentes), "gu-pacote"), False, False, 0)
-                b = botao("Reinstalar agora", "gu-primario", lambda: self.rodar_sistema(["--reinstalar"]))
-                b.set_halign(Gtk.Align.START)
-                card.pack_start(b, False, False, 0)
+                botoes = Gtk.Box(spacing=8)
+                botoes.pack_start(botao("Reinstalar agora", "gu-primario",
+                                        lambda: self.rodar_sistema(["--reinstalar"])), False, False, 0)
+
+                def nao_quero(p=pendentes):
+                    dispensar(p)
+                    self.mostrar(self.lev)
+                botoes.pack_start(botao("Não quero de volta", "gu-secundario", nao_quero), False, False, 0)
+                card.pack_start(botoes, False, False, 0)
                 c.pack_start(card, False, False, 4)
             if lev["erro"]:
                 c.pack_start(rotulo("Não foi possível consultar o sistema: " + lev["erro"], "gu-aviso"),

@@ -1,3 +1,10 @@
+## Gurim Update 1.0.1
+
+- O aviso "programas que ainda não voltaram" reconhece o mesmo app reinstalado como Flatpak pela loja
+  (ex.: Chrome, OBS, GIMP, Steam): ele não aparece mais como faltando.
+- Botão **Não quero de volta** no aviso: some com os itens que você não quer reinstalar (nada é instalado
+  nem removido).
+
 ## Gurim Update 1.0.0
 
 Primeira versão publicada separada do Gurim OS, em três formatos:
