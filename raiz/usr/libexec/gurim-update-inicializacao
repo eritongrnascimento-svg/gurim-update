@@ -1,0 +1,306 @@
+#!/usr/bin/python3 -I
+"""Gurim Update — inicialização (GRUB), suspensão e limpeza automática de kernels (o que a
+"Administração do sistema" do Mint fazia; ela saiu na 0.3.3).
+
+  gurim-update-inicializacao ler                 sem root: JSON com o estado atual
+  gurim-update-inicializacao aplicar <json>      root (pkexec, polkit io.github.gurim.update.inicializacao)
+  gurim-update-inicializacao limpar [--simular]  root (timer gurim-kernels-limpeza.timer): tira os kernels
+                                                 antigos se a limpeza automática estiver ligada
+
+aplicar recebe só as partes que mudaram:
+  {"grub": {"menu": bool, "tempo": 0..60, "lembrar": bool, "argumentos": ["nvidia-drm.modeset=1", ...]},
+   "suspensao": "padrao" | um modo de /sys/power/mem_sleep (s2idle, deep...),
+   "limpeza": {"ligada": bool, "manter": 1..4}}
+Arquivos (cada um só do Gurim Update, nada de editar os do sistema):
+  /etc/default/grub.d/98_gurim-usuario.cfg   menu, tempo, último sistema, argumentos a mais (o 60_gurim fica)
+  /etc/systemd/sleep.conf.d/91-gurim-suspensao.conf   MemorySleepMode
+  /etc/gurim/kernels-limpeza.json            limpeza automática (o timer liga/desliga junto)
+Se o update-grub falhar, o arquivo anterior volta e o GRUB é refeito. A limpeza usa o
+gurim-update-drivers (mesma simulação e proteções da aba Kernels: o kernel em uso e o de reserva nunca
+saem; se o apt fosse remover qualquer outra coisa, nada é feito). Autocontido.
+"""
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+GRUB_USUARIO = "/etc/default/grub.d/98_gurim-usuario.cfg"
+SUSPENSAO = "/etc/systemd/sleep.conf.d/91-gurim-suspensao.conf"
+LIMPEZA = "/etc/gurim/kernels-limpeza.json"
+TIMER = "gurim-kernels-limpeza.timer"
+DRIVERS = "/usr/libexec/gurim-update-drivers"
+MEM_SLEEP = "/sys/power/mem_sleep"
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
+RE_ARG = re.compile(r"^[A-Za-z0-9_.,:=/+@%-]{1,200}$")
+PROIBIDOS = ("root=", "init=", "rw", "ro", "BOOT_IMAGE=", "rd.break", "single", "emergency")
+RE_KERNEL = re.compile(r"^\d+\.\d+\.\d+-\d+-generic$")
+MODOS = {"s2idle": "Leve (s2idle): acorda na hora, gasta um pouco mais de bateria",
+         "deep": "Profunda (deep): desliga mais coisas, gasta menos, demora um pouco para acordar",
+         "shallow": "Intermediária (shallow)"}
+
+
+class Recusa(Exception):
+    pass
+
+
+def rodar(args, timeout=300):
+    return subprocess.run(args, capture_output=True, text=True, env=ENV, timeout=timeout, stdin=subprocess.DEVNULL)
+
+
+# ------------------------------------------------------------------ leitura
+def grub_efetivo(base="/etc/default"):
+    """Valores que o update-grub usaria (grub + grub.d/*.cfg em ordem, o último vence)."""
+    arquivos = [os.path.join(base, "grub")] + sorted(glob.glob(os.path.join(base, "grub.d", "*.cfg")))
+    script = ('for f in "$@"; do [ -r "$f" ] && . "$f" >/dev/null 2>&1; done; '
+              'printf "%s\\n" "$GRUB_TIMEOUT_STYLE" "$GRUB_TIMEOUT" "$GRUB_DEFAULT" "$GRUB_SAVEDEFAULT" '
+              '"$GRUB_CMDLINE_LINUX_DEFAULT"')
+    r = rodar(["sh", "-c", script, "sh", *arquivos], 20)
+    v = (r.stdout.split("\n") + [""] * 5)[:5]
+    try:
+        tempo = int(float(v[1] or 5))
+    except ValueError:
+        tempo = 5
+    return {"menu": v[0] != "hidden", "tempo": tempo, "lembrar": v[2] == "saved" and v[3] == "true",
+            "linha": v[4].split()}
+
+
+def argumentos_do_usuario(caminho=None):
+    caminho = caminho or GRUB_USUARIO
+    try:
+        texto = open(caminho, encoding="utf-8").read()
+    except OSError:
+        return []
+    m = re.search(r'^GRUB_CMDLINE_LINUX_DEFAULT="\$GRUB_CMDLINE_LINUX_DEFAULT\s*([^"]*)"', texto, re.M)
+    return m.group(1).split() if m else []
+
+
+def modos_suspensao(caminho=None):
+    """(['s2idle', 'deep'], 'deep') — modos que a placa oferece e o que está valendo agora."""
+    caminho = caminho or MEM_SLEEP
+    try:
+        texto = open(caminho, encoding="utf-8").read().split()
+    except OSError:
+        return [], ""
+    atual = next((t.strip("[]") for t in texto if t.startswith("[")), "")
+    return [t.strip("[]") for t in texto], atual
+
+
+def suspensao_escolhida(caminho=None):
+    caminho = caminho or SUSPENSAO
+    try:
+        m = re.search(r"^MemorySleepMode=(\S+)", open(caminho, encoding="utf-8").read(), re.M)
+        return m.group(1) if m else "padrao"
+    except OSError:
+        return "padrao"
+
+
+def lembrar_possivel():
+    """O GRUB grava a última escolha no grubenv, e não consegue gravar em Btrfs/ZFS."""
+    r = rodar(["findmnt", "-no", "FSTYPE", "-T", "/boot/grub"], 20)
+    return r.stdout.strip() not in ("btrfs", "zfs")
+
+
+def ler_limpeza(caminho=None):
+    caminho = caminho or LIMPEZA
+    try:
+        d = json.load(open(caminho, encoding="utf-8"))
+        return {"ligada": bool(d.get("ligada")), "manter": min(4, max(1, int(d.get("manter", 1))))}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {"ligada": False, "manter": 1}
+
+
+def ler():
+    g = grub_efetivo()
+    extras = argumentos_do_usuario()
+    base = list(g["linha"])
+    for a in extras:      # os do Gurim (60_gurim) à parte dos que você acrescentou
+        if a in base:
+            base.remove(a)
+    modos, atual = modos_suspensao()
+    return {"grub": {"menu": g["menu"], "tempo": g["tempo"], "lembrar": g["lembrar"], "argumentos": extras,
+                     "do_sistema": base, "lembrar_possivel": lembrar_possivel()},
+            "suspensao": {"modos": [{"id": m, "nome": MODOS.get(m, m)} for m in modos], "agora": atual,
+                          "escolhida": suspensao_escolhida()},
+            "limpeza": ler_limpeza()}
+
+
+# ------------------------------------------------------------------ validação e escrita
+def validar_grub(g):
+    if not isinstance(g, dict):
+        raise Recusa("grub: formato inválido")
+    tempo = g.get("tempo")
+    if not isinstance(tempo, int) or isinstance(tempo, bool) or not 0 <= tempo <= 60:
+        raise Recusa("grub: o tempo vai de 0 a 60 segundos")
+    if g.get("lembrar") and not lembrar_possivel():
+        raise Recusa("o /boot está em Btrfs: o GRUB não consegue gravar a última escolha lá")
+    args = g.get("argumentos", [])
+    if not isinstance(args, list) or len(args) > 20:
+        raise Recusa("grub: no máximo 20 argumentos")
+    for a in args:
+        if not isinstance(a, str) or not RE_ARG.match(a):
+            raise Recusa(f"argumento inválido: {a!r:.60} (sem espaços, aspas ou $)")
+        if a in PROIBIDOS or a.startswith(tuple(p for p in PROIBIDOS if p.endswith("="))):
+            raise Recusa(f"o argumento {a} mexe na partida do sistema e não pode ser posto aqui")
+    return {"menu": bool(g.get("menu")), "tempo": tempo, "lembrar": bool(g.get("lembrar")),
+            "argumentos": list(dict.fromkeys(args))}
+
+
+def texto_grub(g):
+    linhas = ["# Gurim OS — feito pelo Gurim Update (Kernels → Inicialização). Mude por lá.",
+              f"GRUB_TIMEOUT_STYLE={'menu' if g['menu'] else 'hidden'}",
+              f"GRUB_TIMEOUT={g['tempo']}"]
+    linhas += (["GRUB_DEFAULT=saved", "GRUB_SAVEDEFAULT=true"] if g["lembrar"] else
+               ["GRUB_DEFAULT=0", "GRUB_SAVEDEFAULT=false"])
+    if g["argumentos"]:
+        linhas.append('GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT ' + " ".join(g["argumentos"]) + '"')
+    return "\n".join(linhas) + "\n"
+
+
+def escrever(caminho, texto):
+    os.makedirs(os.path.dirname(caminho), mode=0o755, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(caminho), prefix=".gurim-")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(texto)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, caminho)
+
+
+def aplicar_grub(g, update_grub=("update-grub",)):
+    try:
+        antes = open(GRUB_USUARIO, encoding="utf-8").read()
+    except OSError:
+        antes = None
+    escrever(GRUB_USUARIO, texto_grub(g))
+    print("Refazendo o menu do GRUB…", flush=True)
+    r = rodar(list(update_grub), 600)
+    if r.returncode:
+        if antes is None:
+            os.unlink(GRUB_USUARIO)
+        else:
+            escrever(GRUB_USUARIO, antes)
+        rodar(list(update_grub), 600)
+        raise Recusa("o update-grub falhou e o arquivo anterior voltou: " +
+                     ((r.stderr or r.stdout).strip().splitlines() or ["?"])[-1])
+    print("GRUB refeito: vale no próximo boot.", flush=True)
+
+
+def aplicar_suspensao(modo, modos_validos):
+    if modo == "padrao":
+        if os.path.exists(SUSPENSAO):
+            os.unlink(SUSPENSAO)
+        print("Suspensão: o padrão da placa.", flush=True)
+        return
+    if modo not in modos_validos:
+        raise Recusa(f"a placa não oferece o modo de suspensão {modo!r:.20}")
+    escrever(SUSPENSAO, "# Gurim OS — feito pelo Gurim Update (Kernels → Suspensão). Mude por lá.\n"
+                        f"[Sleep]\nMemorySleepMode={modo}\n")
+    print(f"Suspensão: {modo} (vale na próxima vez que o computador dormir).", flush=True)
+
+
+def aplicar_limpeza(l):
+    if not isinstance(l, dict) or not isinstance(l.get("manter"), int) or not 1 <= l["manter"] <= 4:
+        raise Recusa("limpeza: manter vai de 1 a 4 kernels além do em uso")
+    conf = {"ligada": bool(l.get("ligada")), "manter": l["manter"]}
+    escrever(LIMPEZA, json.dumps(conf) + "\n")
+    rodar(["systemctl", "enable" if conf["ligada"] else "disable", "--now", TIMER], 60)
+    print("Limpeza automática de kernels: " + (f"ligada (toda semana; ficam o em uso e mais {conf['manter']})"
+                                              if conf["ligada"] else "desligada"), flush=True)
+
+
+def aplicar(pedido):
+    if not isinstance(pedido, dict) or not pedido or set(pedido) - {"grub", "suspensao", "limpeza"}:
+        raise Recusa("pedido inválido")
+    g = validar_grub(pedido["grub"]) if "grub" in pedido else None   # valida tudo antes de mudar algo
+    if "suspensao" in pedido:
+        modos, _ = modos_suspensao()
+        if pedido["suspensao"] != "padrao" and pedido["suspensao"] not in modos:
+            raise Recusa(f"a placa não oferece o modo de suspensão {pedido['suspensao']!r:.20}")
+    if "limpeza" in pedido:
+        l = pedido["limpeza"]
+        if not isinstance(l, dict) or not isinstance(l.get("manter"), int) or not 1 <= l["manter"] <= 4:
+            raise Recusa("limpeza: manter vai de 1 a 4 kernels além do em uso")
+    if "suspensao" in pedido:
+        aplicar_suspensao(pedido["suspensao"], modos_suspensao()[0])
+    if "limpeza" in pedido:
+        aplicar_limpeza(pedido["limpeza"])
+    if g:
+        aplicar_grub(g)
+
+
+# ------------------------------------------------------------------ limpeza automática
+def kernels_instalados():
+    r = rodar(["dpkg-query", "-W", "-f", "${Package} ${db:Status-Status}\n", "linux-image-[0-9]*"], 60)
+    vs = [l.split()[0][len("linux-image-"):] for l in r.stdout.splitlines() if l.endswith(" installed")]
+    return sorted((v for v in vs if RE_KERNEL.match(v)),
+                  key=lambda v: tuple(int(x) for x in re.findall(r"\d+", v)), reverse=True)
+
+
+def a_remover(instalados, rodando, manter):
+    """Ficam o em uso e os `manter` mais novos dos outros (o primeiro deles é a reserva)."""
+    outros = [v for v in instalados if v != rodando]
+    return outros[max(1, manter):]
+
+
+def limpar(simular=False):
+    conf = ler_limpeza()
+    if not conf["ligada"] and not simular:
+        print("limpeza automática desligada", flush=True)
+        return 0
+    alvo = a_remover(kernels_instalados(), os.uname().release, conf["manter"])
+    if not alvo:
+        print("nenhum kernel antigo para tirar", flush=True)
+        return 0
+    lote = [{"op": "kernel", "versao": v, "ligar": False} for v in alvo]
+    fd, caminho = tempfile.mkstemp(prefix="gurim-kernels-", suffix=".json")
+    with os.fdopen(fd, "w") as f:
+        json.dump(lote, f)
+    try:
+        print("Kernels antigos: " + ", ".join(alvo), flush=True)
+        r = subprocess.run([DRIVERS, "plano" if simular else "lote", caminho], env=ENV, stdin=subprocess.DEVNULL)
+        return r.returncode
+    finally:
+        os.unlink(caminho)
+
+
+def main(args):
+    try:
+        if args in (["auto", "sim"], ["auto", "nao"]):
+            if os.geteuid() != 0:
+                raise Recusa("precisa rodar como root")
+            caminho = "/etc/gurim/update-auto-desligado"
+            if args[1] == "nao":
+                os.makedirs("/etc/gurim", exist_ok=True)
+                if not os.path.exists(caminho):
+                    with open(caminho, "x"):
+                        pass
+            elif os.path.exists(caminho):
+                os.unlink(caminho)
+            return 0
+        if args == ["ler"]:
+            print(json.dumps(ler(), ensure_ascii=False))
+            return 0
+        if args[:1] == ["limpar"] and args[1:] in ([], ["--simular"]):
+            if os.geteuid() != 0 and "--simular" not in args:
+                raise Recusa("precisa rodar como root")
+            return limpar("--simular" in args)
+        if len(args) == 2 and args[0] == "aplicar":
+            if os.geteuid() != 0:
+                raise Recusa("precisa rodar como root (pkexec)")
+            with open(args[1], encoding="utf-8") as f:
+                aplicar(json.load(f))
+            print("pronto", flush=True)
+            return 0
+        raise Recusa("uso: gurim-update-inicializacao ler | aplicar <json> | limpar [--simular]")
+    except Recusa as e:
+        print("erro: " + str(e), file=sys.stderr, flush=True)
+        return 2
+    except (OSError, ValueError) as e:
+        print(f"erro: {e}", file=sys.stderr, flush=True)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

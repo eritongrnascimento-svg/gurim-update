@@ -1,0 +1,17 @@
+[Unit]
+Description=Gurim Update: avisa se há atualizações (não baixa nem instala nada)
+Documentation=man:apt-get(8)
+# Desligado pelo Gurim Update (sino) ou pelo botão "Não avisar mais": nem chega a rodar
+ConditionPathExists=!%h/.config/gurim/update-avisos-desligado
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/gurim-update-avisar
+# leve: prioridade mínima de CPU e disco, sem atrapalhar jogo ou gravação
+Nice=19
+CPUSchedulingPolicy=idle
+IOSchedulingClass=idle
+MemoryHigh=300M
+# com botões, a notificação espera a resposta (o próprio avisador desiste em 30 min)
+TimeoutStartSec=40min

@@ -1,7 +1,5 @@
 [
   {"pacote": "gurim-update", "nome": "Gurim Update", "repo": "eritongrnascimento-svg/gurim-update", "asset": "^gurim-update_.*_all\\.deb$"},
-  {"pacote": "gpu-pro",    "nome": "GPU-PRO",     "repo": "eritongrnascimento-svg/GPU-PRO",    "asset": "^gpu-pro_.*_amd64\\.deb$"},
   {"pacote": "nexus-boot", "nome": "Nexus Boot",  "repo": "eritongrnascimento-svg/nexus-boot", "asset": "^nexus-boot_.*_amd64\\.deb$"},
-  {"pacote": "lume-store", "nome": "Gurim Store", "repo": "eritongrnascimento-svg/lume-store", "asset": "^lume-store_.*\\.deb$"},
-  {"pacote": "aliandeb",   "nome": "GurimDeb",    "repo": null}
+  {"pacote": "gurim-store", "nome": "Gurim Store", "repo": "eritongrnascimento-svg/lume-store", "asset": "^gurim-store_.*\\.deb$"}
 ]

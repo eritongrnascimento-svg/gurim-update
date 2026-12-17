@@ -1,14 +1,25 @@
 #!/usr/bin/python3
 """Gurim Update — o único lugar de atualizações do Gurim OS.
 
-Junta o sistema (APT), os apps Flatpak e os apps do Gurim (releases do GitHub). Nunca instala
-nada sozinho: só avisa. Antes de instalar mostra o que muda, em grupos (Plasma, kernel, driver
+Junta o sistema (APT), os apps Flatpak e os apps do Gurim (releases do GitHub). Somente o próprio Gurim Update pode se atualizar sozinho. Antes de instalar mostra o que muda, em grupos (Plasma, kernel, driver
 NVIDIA, base do sistema, apps), com o risco de cada um; o que pode quebrar vem desmarcado.
 
   gurim-update              abre a janela
   gurim-update --verificar  confere em silêncio (uma vez por dia) e só avisa
   gurim-update --listar     mostra no terminal o que a janela mostraria (diagnóstico)
+  gurim-update --instalar NOME...   instala esses itens da lista sem abrir a janela (a Ilha usa)
+  gurim-update --instalar-tudo      instala tudo o que a janela instalaria sem perguntar
   gurim-update --nova-versao   abre direto a instalação de uma versão nova do sistema (ISO)
+
+Aba Fontes: repositórios oficiais e espelhos, PPAs, outros repositórios e chaves (no lugar do
+mintsources), gravados pelo ajudante root gurim-update-fontes.
+Versão nova pelo servidor de atualização (OTA, dl.gurimos.cloud): lista assinada, conferida pela chave do sistema;
+"Baixar e instalar" chama gurim-atualizar-sistema --ota (gurim-ota-baixar confere assinatura e SHA-256).
+Aba Limpeza: dependências sem uso, restos de programas, downloads, runtimes Flatpak, registros,
+temporários e relatórios de travamento (gurim-update-limpeza); por padrão limpa depois de cada atualização.
+Abas Drivers e Kernels: driver NVIDIA (ramos aberto/proprietário/servidor, voltar ao anterior), outros
+dispositivos, microcode/firmware; kernels (instalar/remover, mantendo o atual e um anterior). No lugar do
+mintdrivers, pelo ajudante root gurim-update-drivers, sempre com simulação antes.
 
 Versão nova do Gurim OS sem formatar: roda o gurim-atualizar-sistema (--interface) por baixo,
 com barra de progresso, perguntas em janelas e a saída completa na aba Registro.
@@ -26,7 +37,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSAO = "1.0.1"
+VERSAO = "1.4.2"
 # Instalado (.deb ou Gurim OS): tudo em /usr. Portátil (AppImage ou executável): tudo ao lado deste arquivo,
 # em <pasta>/usr; as partes que rodam como root vão para ~/.cache, porque o root não lê dentro do AppImage.
 RAIZ_APP = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -34,21 +45,25 @@ PORTATIL = RAIZ_APP != "/usr"
 CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "gurim-update")
 
 
+AJUDANTES = ("share/gurim/update/apps.json", "libexec/gurim-update-instalar", "sbin/gurim-atualizar-sistema",
+             "libexec/gurim-update-fontes", "libexec/gurim-update-drivers",
+             "libexec/gurim-update-inicializacao", "libexec/gurim-update-limpeza")
+
+
 def _ajudantes():
     if not PORTATIL:
-        return ("/usr/share/gurim/update/apps.json", "/usr/libexec/gurim-update-instalar",
-                "/usr/sbin/gurim-atualizar-sistema")
+        return tuple("/usr/" + rel for rel in AJUDANTES)
     destino = os.path.join(CACHE, "portatil", VERSAO, "usr")
-    for rel in ("share/gurim/update/apps.json", "libexec/gurim-update-instalar", "sbin/gurim-atualizar-sistema"):
+    for rel in AJUDANTES:
         de, para = os.path.join(RAIZ_APP, rel), os.path.join(destino, rel)
         if os.path.exists(de):
             os.makedirs(os.path.dirname(para), exist_ok=True)
             shutil.copy2(de, para)
-    return tuple(os.path.join(destino, rel) for rel in
-                 ("share/gurim/update/apps.json", "libexec/gurim-update-instalar", "sbin/gurim-atualizar-sistema"))
+    return tuple(os.path.join(destino, rel) for rel in AJUDANTES)
 
 
-LISTA, AJUDANTE, ATUALIZAR_SISTEMA = _ajudantes()
+LISTA, AJUDANTE, ATUALIZAR_SISTEMA, AJUDANTE_FONTES, AJUDANTE_DRIVERS, _AJUDANTE_INICIO, AJUDANTE_LIMPEZA = \
+    _ajudantes()
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # Etapas do gurim-atualizar-sistema ("==> texto") e onde a barra fica em cada uma.
 # A cópia (rsync) anda de 12% a 70% pela porcentagem que o próprio rsync mostra.
@@ -60,6 +75,11 @@ ETAPAS_ISO = [("Abrindo a ISO", 0.02, "Abrir a ISO nova"), ("Gurim OS instalado"
               ("Trocando o sistema", 0.78, "Trocar o sistema (o atual fica guardado)"),
               ("Reinstalando", 0.84, "Reinstalar os pacotes que você tinha"),
               ("Gerando a inicializa", 0.92, "Gerar a inicialização (initramfs e GRUB)")]
+# Com versão do servidor (--ota): o download vai de 0 a 45%; as etapas da troca, de 45 a 100%
+FATIA_DOWNLOAD = 0.45
+ETAPAS_OTA = [("Baixando a versão", 0.0, "Baixar e conferir a versão nova (assinatura e SHA-256)")] + \
+    [(p, FATIA_DOWNLOAD + f * (1 - FATIA_DOWNLOAD), "Abrir a versão baixada" if n == "Abrir a ISO nova" else n)
+     for p, f, n in ETAPAS_ISO]
 API = "https://api.github.com/repos/{}/releases/latest"
 AGENTE = {"User-Agent": "gurim-update", "Accept": "application/vnd.github+json"}
 AMARELO, COBALTO = "#F6B800", "#1F3F8F"
@@ -94,6 +114,8 @@ GRUPOS = [
      r"cryptsetup|lvm2|bluez|firmware-)",
      "Partida do sistema, rede, som e pacotes. Costuma ser seguro, mas um problema aqui afeta tudo. "
      "Reiniciar é recomendado."),
+    ("integrados", "Gurim Teclado e Gurim Jogos", "baixo", r"^gurim-(teclado|jogos)$",
+     "Atualiza os aplicativos que vieram com o Gurim OS. A primeira atualização também os registra no APT."),
     ("apps", "Apps e bibliotecas", "baixo", r".",
      "Programas e bibliotecas comuns. Baixo risco."),
     ("flatpak", "Apps Flatpak", "baixo", None,
@@ -250,6 +272,53 @@ DISPENSADOS = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser(
                            "gurim", "update-dispensados")
 
 
+AVISOS_DESLIGADOS = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+                                 "gurim", "update-avisos-desligado")
+
+
+def avisos_ligados():
+    """Avisos de atualização (gurim-update-avisar.timer): ligados se não existe o arquivo de desligado."""
+    return not os.path.exists(AVISOS_DESLIGADOS)
+
+
+def definir_avisos(ligar):
+    """Liga/desliga os avisos para este usuário; o timer da sessão acompanha na hora."""
+    if ligar:
+        try:
+            os.unlink(AVISOS_DESLIGADOS)
+        except FileNotFoundError:
+            pass
+    else:
+        os.makedirs(os.path.dirname(AVISOS_DESLIGADOS), exist_ok=True)
+        open(AVISOS_DESLIGADOS, "w").close()
+    if shutil.which("systemctl"):   # ligado globalmente (pacote/ISO); aqui só a sessão atual
+        subprocess.run(["systemctl", "--user", "start" if ligar else "stop", "gurim-update-avisar.timer"],
+                       capture_output=True, timeout=20)
+
+
+NOVIDADES_DESLIGADAS = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+                                    "gurim", "update-novidades-desligado")
+
+
+def novidades_ligadas():
+    """O Gurim voando com as novidades do repositório (gurim-update-novidades.timer)."""
+    return not os.path.exists(NOVIDADES_DESLIGADAS)
+
+
+def definir_novidades(ligar):
+    if ligar:
+        try:
+            os.unlink(NOVIDADES_DESLIGADAS)
+        except FileNotFoundError:
+            pass
+    else:
+        os.makedirs(os.path.dirname(NOVIDADES_DESLIGADAS), exist_ok=True)
+        open(NOVIDADES_DESLIGADAS, "w").close()
+    if shutil.which("systemctl"):
+        subprocess.run(["systemctl", "--user", "start" if ligar else "stop", "gurim-update-novidades.timer"],
+                       capture_output=True, timeout=20)
+
+
 def dispensar(pacotes):
     """Some do aviso o que você não quer de volta (só para este usuário; nada é instalado nem removido)."""
     os.makedirs(os.path.dirname(DISPENSADOS), exist_ok=True)
@@ -337,6 +406,28 @@ def baixar_pacote(app, progresso=None):
 
 
 # ------------------------------------------------------------------ levantamento completo
+INTEGRADOS = {"gurim-teclado": "gurim_teclado_virtual.py", "gurim-jogos": "gurim_proton_ntfs.py"}
+
+
+def integrados_da_iso():
+    """Aplicativos que vieram na ISO sem registro no dpkg. Só oferecer se o APT os conhece."""
+    for nome, modulo in INTEGRADOS.items():
+        if not os.path.isfile("/usr/bin/" + nome) or not os.path.isfile("/usr/lib/gurim/" + modulo):
+            continue
+        if versao_instalada(nome):
+            continue
+        plano = apt_simular("install", "--no-remove", nome)
+        if not plano["erro"] and not plano["remv"]:
+            for pacote, antes, depois in plano["inst"]:
+                if pacote == nome and not antes:
+                    yield nome, "ISO", depois
+
+
+def opcoes_apt(pacotes):
+    migrar = any(p in INTEGRADOS and not versao_instalada(p) for p in pacotes)
+    return ["--no-remove"] if migrar else ["--only-upgrade", "--no-remove"]
+
+
 def levantar(atualizar_listas=False):
     """Tudo o que há para atualizar, em grupos. Não instala nada."""
     aviso_listas = apt_atualizar_listas() if atualizar_listas else None
@@ -345,6 +436,8 @@ def levantar(atualizar_listas=False):
               for g in GRUPOS}
     for nome, antiga, nova in sim["inst"]:
         grupos[grupo_do_pacote(nome)]["itens"].append((nome, antiga, nova))
+    presentes = {item[0] for item in sim["inst"]}
+    grupos["integrados"]["itens"].extend(i for i in integrados_da_iso() if i[0] not in presentes)
     for gid, g in grupos.items():
         g["extras"] = notas_extras(gid, [i[0] for i in g["itens"]])
     for pid, _antiga, nova, nome in flatpak_atualizacoes():
@@ -355,13 +448,38 @@ def levantar(atualizar_listas=False):
             grupos["gurim"]["itens"].append((app["nome"], app["instalada"], app["disponivel"], app))
     return {"grupos": [grupos[g[0]] for g in GRUPOS if grupos[g[0]]["itens"]],
             "remover": sim["remv"], "fase": sorted(set(sim["fase"])), "erro": sim["erro"],
-            "aviso_listas": aviso_listas, "idade_listas": apt_listas_idade()}
+            "aviso_listas": aviso_listas, "idade_listas": apt_listas_idade(), "ota": levantar_ota()}
+
+
+def levantar_ota():
+    """Versão nova do Gurim OS no servidor de atualização (só lê e confere a lista assinada)."""
+    try:
+        import gurim_ota as O
+    except ImportError:
+        return None
+    if not O.configurado():
+        return None
+    try:
+        canais = O.ler_canais(trabalho=os.path.join(CACHE, "ota"))
+        sit = O.situacao(canais)
+        for chave in ("atualizar", "voltar"):
+            e = sit.get(chave)
+            if e and "iso" not in e:
+                try:
+                    sit[chave + "_tamanho"] = O.tamanho_do_canal(e, O.baixar_manifesto(e, None))
+                except Exception:
+                    sit[chave + "_tamanho"] = None
+            elif e:
+                sit[chave + "_tamanho"] = O.tamanho_do_canal(e)
+        return {"sit": sit, "erro": None}
+    except Exception as e:
+        return {"sit": None, "erro": str(e)}
 
 
 def tamanho_download(pacotes):
     """Bytes a baixar para atualizar esses pacotes (o que já está no cache do apt não conta)."""
     r = subprocess.run(["apt-get", "-qq", "--print-uris", "-o", "Debug::NoLocking=1", "install",
-                        "--only-upgrade", "--no-remove", *pacotes], capture_output=True, text=True, env=ENV_C)
+                        *opcoes_apt(pacotes), *pacotes], capture_output=True, text=True, env=ENV_C)
     total = 0
     for linha in r.stdout.splitlines():
         partes = linha.split()
@@ -380,7 +498,7 @@ def simular_selecao(grupos_sel):
            "gurim": [i for g in grupos_sel if g["id"] == "gurim" for i in g["itens"]]}
     if not apt:
         return res
-    sim = apt_simular("install", "--only-upgrade", "--no-remove", *apt)
+    sim = apt_simular("install", *opcoes_apt(apt), *apt)
     res["erro"] = sim["erro"]
     res["remover"] = sim["remv"]
     escolhidos = {g["id"] for g in grupos_sel}
@@ -426,6 +544,114 @@ def texto_simulacao(res):
     return "\n".join(linhas)
 
 
+# ------------------------------------------------------------------ reparo de atualizações que falharam
+# O ajudante root já tenta sozinho (termina o que ficou pela metade e instala de novo); o que sobra é
+# reconhecido aqui pelo registro da tentativa, em inglês ou português, e vira uma explicação com as
+# ações de reparo. Ações: ("reparar", tipo, pacotes) roda o gurim-update-instalar --reparar; "pular"
+# tira os pacotes da próxima tentativa; "repetir" só tenta de novo.
+def _pacotes_citados(texto, padroes):
+    achados = []
+    for pad in padroes:
+        for m in re.finditer(pad, texto):
+            nome = m.group(1).split(":")[0]
+            if re.fullmatch(r"[a-z0-9][a-z0-9+.-]*", nome) and nome not in achados:
+                achados.append(nome)
+    return achados
+
+
+def diagnosticar(registro):
+    """Lista os problemas achados no registro de uma tentativa: dicts com id, titulo, texto, pacotes,
+    acoes [(rótulo, ação)] e consertado (o ajudante já resolveu sozinho)."""
+    t = registro
+    problemas = []
+
+    def add(pid, titulo, texto, acoes, pacotes=()):
+        if not any(p["id"] == pid for p in problemas):
+            problemas.append({"id": pid, "titulo": titulo, "texto": texto, "acoes": acoes,
+                              "pacotes": list(pacotes), "consertado": False})
+
+    scripts = _pacotes_citados(t, [r"(?:erro processando pacote|error processing package) ([^\s(]+) \(",
+                                   r"dpkg: (?:erro|error) [^\n]*?pacote ([^\s(]+)",
+                                   r"/var/lib/dpkg/info/([^\s/]+)\.(?:postinst|preinst|prerm|postrm)"])
+    stdout_fechado = re.search(r"echo: I/O error|couldn't close stdout|Bad file descriptor", t)
+    conflitos = _pacotes_citados(t, [r"(?:trying to overwrite|tentando sobrescrever) [^\n]*?(?:package|pacote) "
+                                     r"([^\s,]+)", r"Erro? processando o arquivo [^\n]*?/([a-z0-9][a-z0-9+.-]*)_"])
+    if re.search(r"trying to overwrite|tentando sobrescrever", t):
+        alvo = _pacotes_citados(t, [r"(?:processing archive|processando o arquivo) [^\n]*?/([a-z0-9][a-z0-9+.-]*)_"])
+        add("conflito", "Dois pacotes querem o mesmo arquivo",
+            "Um pacote novo traz um arquivo que já pertence a outro pacote instalado. Normalmente uma das "
+            "versões é corrigida em poucos dias. Dá para esperar (pular o pacote agora) ou deixar o novo "
+            "substituir o arquivo.",
+            [("Pular e atualizar o resto", ("pular",)),
+             ("Deixar substituir e tentar de novo", ("reparar", "sobrescrever", alvo or conflitos))],
+            alvo or conflitos)
+    if re.search(r"Could not get lock|Não foi possível obter (?:o )?(?:trava|lock)|is another process using it|"
+                 r"outro processo (?:está )?usando", t):
+        add("trava", "Outro instalador está usando o sistema de pacotes",
+            "Enquanto outro programa instala algo (Discover, Gurim Store, um apt no terminal ou a "
+            "atualização automática), o Gurim Update espera até 2 minutos e depois desiste. Feche o outro "
+            "instalador ou espere ele terminar e tente de novo.",
+            [("Tentar de novo", ("repetir",))])
+    if re.search(r"No space left on device|Sem espaço disponível|não há espaço|You don't have enough free space|"
+                 r"Você não tem espaço livre suficiente", t):
+        add("espaco", "Falta espaço no disco",
+            "A atualização precisa de espaço livre em /. Apague os downloads antigos do APT (não remove "
+            "nenhum programa) e, se ainda faltar, libere espaço na sua pasta pessoal ou apague cópias "
+            "antigas do sistema em \"Versão do sistema\".",
+            [("Apagar downloads antigos e tentar de novo", ("reparar", "cache", []))])
+    if re.search(r"Hash Sum mismatch|Soma de verificação|Falha ao buscar|Failed to fetch|Temporary failure resolving|"
+                 r"Falha temporária ao resolver|Could not resolve|Não foi possível resolver|Connection failed|"
+                 r"Conexão falhou|File has unexpected size|Arquivo tem tamanho inesperado", t):
+        add("download", "O download dos pacotes falhou",
+            "A internet caiu no meio, o espelho estava sendo atualizado ou um arquivo chegou corrompido. "
+            "Confira a conexão; o reparo apaga os downloads ruins e baixa as listas de novo. Se repetir, "
+            "troque o espelho na aba Fontes.",
+            [("Baixar de novo", ("reparar", "cache", []))])
+    if re.search(r"unmet dependencies|dependências desencontradas|held broken packages|pacotes quebrados "
+                 r"retidos|Unable to correct problems|Impossível corrigir problemas", t):
+        add("dependencias", "Dependências que não fecham",
+            "Algum pacote da seleção depende de uma versão que ainda não chegou ao repositório (comum logo "
+            "depois de uma atualização grande do Plasma ou do Ubuntu). O reparo tenta acertar sem remover "
+            "nada; se não der, atualize o resto e deixe esse grupo para daqui a alguns dias.",
+            [("Reparar dependências", ("reparar", "pendentes", [])), ("Pular e atualizar o resto", ("pular",))],
+            _pacotes_citados(t, [r"(?m)^\s*([a-z0-9][a-z0-9+.-]*) *: *(?:Depende|Depends)"]))
+    if re.search(r"dpkg was interrupted|dpkg foi interrompido|dpkg --configure -a", t) or scripts:
+        texto = ("A instalação de " + ", ".join(scripts) + " parou no meio" if scripts else
+                 "Uma instalação anterior parou no meio") + ": o pacote foi copiado, mas a etapa de configuração " \
+                "falhou. Enquanto isso não for terminado, nenhuma outra atualização passa."
+        if stdout_fechado:
+            texto += (" Neste caso a causa foi do próprio Gurim Update (a saída do instalador fechada), já "
+                      "corrigida: o reparo termina a configuração normalmente.")
+        else:
+            texto += " Se o reparo não resolver, reinstalar o pacote refaz os arquivos e os scripts dele."
+        acoes = [("Reparar e tentar de novo", ("reparar", "pendentes", []))]
+        if scripts:
+            acoes.append(("Reinstalar " + ", ".join(scripts), ("reparar", "reinstalar", scripts)))
+            acoes.append(("Pular e atualizar o resto", ("pular",)))
+        add("pendente", "Uma instalação ficou pela metade", texto, acoes, scripts)
+    if "gurim-reparo: consertado" in t:
+        for p in problemas:
+            p["consertado"] = True
+    if not problemas and re.search(r"^(?:E|Erro?):", t, re.M):
+        add("desconhecido", "O instalador parou com um erro",
+            "O Gurim Update não reconheceu este erro. O reparo geral termina pacotes pela metade e acerta "
+            "dependências sem remover nada; a mensagem completa está na aba Registro.",
+            [("Reparar e tentar de novo", ("reparar", "pendentes", [])), ("Ver o registro", ("registro",))])
+    return problemas
+
+
+def pacotes_pela_metade():
+    """Pacotes que uma atualização anterior deixou pela metade: desempacotados (U), meio configurados
+    (F), meio instalados (H) ou esperando gatilhos (W, t). dpkg-query não precisa de root."""
+    try:
+        r = subprocess.run(["dpkg-query", "-W", "-f=${db:Status-Abbrev}|${Package}\\n"],
+                           capture_output=True, text=True, env=ENV_C, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [nome for estado, _b, nome in (l.partition("|") for l in r.stdout.splitlines())
+            if len(estado) > 1 and estado[1] in "UFHWt"]
+
+
 def resumo(lev):
     total = sum(len(g["itens"]) for g in lev["grupos"])
     altos = [g["nome"] for g in lev["grupos"] if g["risco"] == "alto"]
@@ -451,7 +677,117 @@ def listar():
     print(f"\n{total} atualização(ões); risco alto: {', '.join(altos) or 'nenhum'}")
 
 
+def instalar_terminal(nomes):
+    """`gurim-update --instalar NOME...` (ou `--instalar-tudo`): instala sem abrir a janela, com os mesmos
+    ajudantes, a mesma senha (polkit) e as mesmas travas da janela. Usado pela Ilha. Fala por linhas:
+      gurim-progresso: <0-100> <texto>      andamento
+      gurim-erro: <texto>                   o que falhou
+    Código: 0 instalou; 1 falhou ou a senha foi negada; 3 precisa da janela (risco alto, remoção,
+    dependência de outro grupo ou item que só a janela trata), e quem chamou deve abrir o Gurim Update."""
+    def falar(pct, texto):
+        print(f"gurim-progresso: {int(max(0, min(100, pct)))} {texto}", flush=True)
+
+    def precisa_janela(motivo):
+        print(f"gurim-erro: {motivo}", flush=True)
+        return 3
+
+    falar(0, "Conferindo o que vai mudar…")
+    lev = levantar()
+    tudo = not nomes
+    escolhidos = []
+    achados = set()
+    for g in lev["grupos"]:
+        itens = [i for i in g["itens"] if tudo or i[0] in nomes]
+        if not itens:
+            continue
+        if g["risco"] == "alto":
+            return precisa_janela(f"{g['nome']} pede confirmação na janela do Gurim Update")
+        if g["id"] == "integrados":
+            return precisa_janela("os apps integrados da ISO são escolhidos na janela do Gurim Update")
+        achados.update(i[0] for i in itens)
+        escolhidos.append({**g, "itens": itens})
+    faltam = [n for n in nomes if n not in achados]
+    if faltam:
+        return precisa_janela("não está mais na lista: " + ", ".join(faltam))
+    if not escolhidos:
+        falar(100, "Nada para atualizar")
+        return 0
+    sim = simular_selecao(escolhidos)
+    if sim["erro"] or sim["remover"] or sim["fora"]:
+        return precisa_janela(sim["erro"] or ("exigiria remover " + ", ".join(i[0] for i in sim["remover"]))
+                              if (sim["erro"] or sim["remover"]) else "puxa pacotes de outros grupos")
+    for pasta in ("/usr/lib/gurim", os.path.join(RAIZ_APP, "lib/gurim-update")):
+        if pasta not in sys.path:
+            sys.path.insert(0, pasta)
+    try:
+        import gurim_limpeza_aba
+        limpar = gurim_limpeza_aba.limpar_depois_ligado()
+    except Exception:
+        limpar = False
+    apt, flatpaks, gurim = sim["apt"], [i[3] for i in sim["flatpak"]], [i[3] for i in sim["gurim"]]
+    partes = [p for p in (apt, flatpaks, gurim) if p]
+    peso = 100.0 / len(partes)
+    base = 0.0
+    erros = []
+
+    def ajudante(args):
+        p = subprocess.Popen(["pkexec", AJUDANTE, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, encoding="utf-8", errors="replace")
+        ultimas = []
+        for linha in p.stdout:
+            m = re.match(r"^(?:pmstatus|dlstatus):[^:]*:([\d.]+):(.*)", linha)
+            if m:
+                falar(base + float(m.group(1)) * peso / 100, m.group(2).strip()[:100])
+            elif linha.strip():
+                ultimas.append(linha.strip())
+        return p.wait(), ultimas
+
+    if apt:
+        falar(base, f"Atualizando {len(apt)} pacote(s) do sistema…")
+        codigo, ultimas = ajudante([*(["--limpar"] if limpar and not gurim else []), "--apt", *apt])
+        if codigo:
+            erros.append([l for l in ultimas if l.startswith(("E:", "Erro"))][-1:] or ultimas[-1:] or
+                         ["senha não informada"])
+        base += peso
+    if flatpaks and not erros:
+        falar(base, f"Atualizando {len(flatpaks)} app(s) Flatpak…")
+        r = subprocess.run(["flatpak", "update", "-y", "--noninteractive", *flatpaks], capture_output=True, text=True)
+        if r.returncode:
+            erros.append(r.stderr.strip().splitlines()[-1:] or ["Flatpak falhou"])
+        base += peso
+    if gurim and not erros:
+        arquivos = []
+        try:
+            for i, app in enumerate(gurim):
+                falar(base + peso * i / len(gurim) / 2, f"Baixando {app['nome']} {app['disponivel']}…")
+                arquivos.append(baixar_pacote(app))
+            falar(base + peso / 2, "Instalando os apps do Gurim…")
+            codigo, ultimas = ajudante([*(["--limpar"] if limpar else []), *arquivos])
+            if codigo:
+                erros.append(ultimas[-1:] or ["senha não informada"])
+        except Exception as e:
+            erros.append([str(e)])
+        finally:
+            for f in arquivos:
+                try:
+                    os.unlink(f)
+                except OSError:
+                    pass
+    if erros:
+        print("gurim-erro: " + " / ".join(e[0] for e in erros)[:300], flush=True)
+        return 1
+    falar(100, "Atualizado")
+    return 0
+
+
 def verificar_em_segundo_plano():
+    """Antigo aviso do login (autostart). Desde a 1.1.0 quem avisa é o gurim-update-avisar.timer
+    (leve, a cada 6 h, com opção de desligar); o atalho antigo pode sobrar em /etc/xdg/autostart
+    numa atualização do pacote, então este modo não faz mais nada quando o avisador existe."""
+    if os.path.exists("/usr/libexec/gurim-update-avisar"):
+        return
+    if not avisos_ligados():
+        return
     marca = os.path.join(CACHE, "ultima-verificacao")
     try:
         if time.time() - os.path.getmtime(marca) < 20 * 3600:
@@ -469,7 +805,7 @@ def verificar_em_segundo_plano():
     texto = ", ".join(partes) + ". Nada foi instalado."
     if altos:
         texto += " Inclui itens de risco alto: " + ", ".join(altos) + "."
-    r = subprocess.run(["notify-send", "-i", "system-software-update", "-a", "Gurim Update",
+    r = subprocess.run(["notify-send", "-i", "gurim-update", "-a", "Gurim Update",
                         "-A", "abrir=Ver o que muda", f"{total} atualização(ões) disponível(is)", texto],
                        capture_output=True, text=True)
     if r.stdout.strip() == "abrir":
@@ -484,48 +820,67 @@ def janela():
     from gi.repository import Gdk, GLib, Gtk, Pango
     sys.path[:0] = [os.path.join(RAIZ_APP, "lib/gurim-update"), "/usr/lib/gurim"]   # a cópia do app primeiro
     import gurim_aparencia as AP
+    import gurim_motor as M
 
-    css = f"""
-    .gu {{ background-color: alpha(#0a1430, 0.88); color: #e8ecf6; }}
-    .gu.opaco {{ background-color: #0a1430; }}
-    .gu headerbar {{ background: transparent; border: none; box-shadow: none; min-height: 40px; }}
-    .gu.opaco headerbar {{ background-color: #0a1430; background-image: none; }}
-    .gu-titulo {{ font-size: 22pt; font-weight: 800; color: white; }}
-    .gu-sub {{ color: alpha(#e8ecf6, 0.70); }}
-    .gu-rotulo {{ font-family: "JetBrains Mono", monospace; font-size: 8.5pt; letter-spacing: 2px;
-                  color: alpha(#e8ecf6, 0.55); }}
-    .gu-card {{ background-color: alpha(white, 0.045); border: 1px solid alpha(white, 0.09);
-                border-radius: 14px; padding: 14px 16px; }}
-    .gu-card.marcado {{ border-color: alpha({AMARELO}, 0.65); background-color: alpha({AMARELO}, 0.06); }}
-    .gu-card.perigo {{ border-color: alpha(#ff6b6b, 0.7); background-color: alpha(#ff6b6b, 0.08); }}
-    .gu-selo {{ font-size: 8.5pt; font-weight: 800; border-radius: 8px; padding: 2px 8px; }}
-    .gu-selo.alto {{ background-color: alpha(#ff6b6b, 0.20); color: #ff9b9b; }}
-    .gu-selo.medio {{ background-color: alpha({AMARELO}, 0.18); color: #ffd46b; }}
-    .gu-selo.baixo {{ background-color: alpha(#4cd39a, 0.18); color: #7fe7b8; }}
-    .gu-pacote {{ font-family: "JetBrains Mono", monospace; font-size: 9pt; color: alpha(#e8ecf6, 0.80); }}
-    .gu-aviso {{ color: #ffd46b; }}
-    .gu button.gu-primario {{ background-image: none; background-color: {AMARELO}; color: #0c1a42;
-                              font-weight: 800; border: none; border-radius: 10px; padding: 8px 18px; }}
-    .gu button.gu-primario:disabled {{ background-color: alpha(white, 0.10); color: alpha(white, 0.4); }}
-    .gu button.gu-secundario {{ background-image: none; background-color: alpha(white, 0.08); color: white;
-                                border: 1px solid alpha(white, 0.12); border-radius: 10px; padding: 7px 14px; }}
-    .gu check {{ background-image: none; border-radius: 5px; border: 1px solid alpha(white, 0.35);
-                 background-color: alpha(white, 0.06); }}
-    .gu check:checked {{ background-color: {AMARELO}; border-color: {AMARELO}; color: #0c1a42; }}
-    .gu progressbar progress {{ background-image: none; background-color: {AMARELO}; border: none; }}
-    .gu progressbar trough {{ background-image: none; background-color: alpha(white, 0.10); border: none; }}
-    .gu expander title {{ color: alpha(#e8ecf6, 0.75); }}
-    .gu notebook, .gu notebook stack {{ background: transparent; border: none; }}
-    .gu notebook header {{ background: transparent; border: none; box-shadow: none; }}
-    .gu notebook tab {{ color: alpha(#e8ecf6, 0.65); padding: 6px 16px; border: none; }}
-    .gu notebook tab:checked {{ color: white; box-shadow: inset 0 -2px {AMARELO}; }}
-    .gu-etapa {{ color: alpha(#e8ecf6, 0.45); }}
-    .gu-etapa.feita {{ color: #7fe7b8; }}
-    .gu-etapa.atual {{ color: white; font-weight: 800; }}
-    .gu-etapa.erro {{ color: #ff9b9b; font-weight: 800; }}
-    .gu-detalhe {{ font-family: "JetBrains Mono", monospace; font-size: 9pt; color: alpha(#e8ecf6, 0.70); }}
-    .gu-registro, .gu-registro text {{ background-color: alpha(black, 0.25); color: #cfd6e6;
-                    font-family: "JetBrains Mono", monospace; font-size: 9pt; }}
+    # cores nomeadas do gurim_motor (@m_texto, @m_card...): valem no tema claro e no escuro
+    css = """
+    .gu { background-color: @m_pagina; color: @m_texto; }
+    .gu.opaco { background-color: @m_opaco; }
+    .gu headerbar { background: transparent; border: none; box-shadow: none; min-height: 40px; }
+    .gu.opaco headerbar { background-color: @m_opaco; background-image: none; }
+    .gu headerbar, .gu headerbar label, .gu headerbar button { color: @m_texto; }
+    .gu-titulo { font-size: 22pt; font-weight: 800; color: @m_texto; }
+    .gu-sub { color: @m_suave; }
+    .gu-rotulo { font-family: "JetBrains Mono", monospace; font-size: 8.5pt; letter-spacing: 2px;
+                 color: @m_fraco; }
+    .gu-card { background-color: @m_card; border: 1px solid @m_linha;
+               border-radius: 14px; padding: 14px 16px; }
+    .gu-card.marcado { border-color: alpha(@m_destaque, 0.65); background-color: alpha(@m_destaque, 0.07); }
+    .gu-card.perigo { border-color: alpha(@m_perigo, 0.7); background-color: alpha(@m_perigo, 0.08); }
+    .gu-selo { font-size: 8.5pt; font-weight: 800; border-radius: 8px; padding: 2px 8px; }
+    .gu-selo.alto { background-color: alpha(@m_perigo, 0.18); color: @m_perigo; }
+    .gu-selo.medio { background-color: alpha(@m_aviso, 0.18); color: @m_aviso; }
+    .gu-selo.baixo { background-color: alpha(@m_ok, 0.18); color: @m_ok; }
+    .gu-pacote { font-family: "JetBrains Mono", monospace; font-size: 9pt; color: @m_suave; }
+    .gu-aviso { color: @m_aviso; }
+    .gu button.gu-primario { background-image: none; background-color: @m_destaque; color: @m_sobre_destaque;
+                             font-weight: 800; border: none; border-radius: 10px; padding: 8px 18px; }
+    .gu button.gu-primario label { color: @m_sobre_destaque; }
+    .gu button.gu-primario:disabled { background-color: @m_card2; }
+    .gu button.gu-primario:disabled label { color: @m_fraco; }
+    .gu button.gu-secundario { background-image: none; background-color: @m_card2; color: @m_texto;
+                               border: 1px solid @m_linha2; border-radius: 10px; padding: 7px 14px; }
+    .gu button.gu-secundario label { color: @m_texto; }
+    .gu check { background-image: none; border-radius: 5px; border: 1px solid @m_linha2;
+                background-color: @m_campo; }
+    .gu check:checked { background-color: @m_destaque; border-color: @m_destaque; color: @m_sobre_destaque; }
+    .gu progressbar progress { background-image: none; background-color: @m_marca; border: none; }
+    .gu progressbar trough { background-image: none; background-color: @m_linha; border: none; }
+    .gu expander title { color: @m_suave; }
+    .gu notebook, .gu notebook stack { background: transparent; border: none; }
+    .gu notebook header { background: transparent; border: none; box-shadow: none; }
+    .gu notebook tab { color: @m_suave; padding: 6px 16px; border: none; background: transparent;
+                       background-image: none; box-shadow: none; }
+    .gu notebook tab label { color: @m_suave; }
+    .gu notebook tab:checked label { color: @m_texto; }
+    .gu notebook tab:checked { box-shadow: inset 0 -2px @m_destaque; }
+    .gu-etapa { color: @m_fraco; }
+    .gu-etapa.feita { color: @m_ok; }
+    .gu-etapa.atual { color: @m_texto; font-weight: 800; }
+    .gu-etapa.erro { color: @m_perigo; font-weight: 800; }
+    .gu-detalhe { font-family: "JetBrains Mono", monospace; font-size: 9pt; color: @m_suave; }
+    .gu switch { border-radius: 99px; border: 1px solid @m_linha2; background-image: none;
+                 background-color: @m_campo; }
+    .gu switch:checked { background-color: @m_destaque; border-color: @m_destaque; }
+    .gu switch slider { border-radius: 99px; background-image: none; background-color: @m_card2;
+                        border: 1px solid @m_linha2; }
+    .gu switch:checked slider { background-color: @m_sobre_destaque; }
+    .gu entry, .gu combobox entry { background-image: none; background-color: @m_campo; color: @m_texto;
+                 border: 1px solid @m_linha; border-radius: 8px; }
+    .gu popover.gu-avisos { background-color: @m_opaco; color: @m_texto; border: 1px solid @m_linha2;
+                            border-radius: 12px; }
+    .gu-registro, .gu-registro text { background-color: @m_registro; color: @m_registro_texto;
+                   font-family: "JetBrains Mono", monospace; font-size: 9pt; }
     """
 
     def rotulo(texto, classe="", wrap=True, markup=False, xalign=0.0):
@@ -548,13 +903,13 @@ def janela():
     class Janela(Gtk.ApplicationWindow):
         def __init__(self, app):
             super().__init__(application=app, title="Gurim Update")
-            self.set_default_size(820, 680)
-            self.set_icon_name("system-software-update")
+            # Paisagem: a janela abre larga. As abas rolam por dentro (rolavel), então a aba mais alta não
+            # estica mais a janela para cima (ela abria com ~1040 px de altura, em retrato).
+            self.set_default_size(1080, 700)
+            self.set_icon_name("gurim-update" if Gtk.IconTheme.get_default().has_icon("gurim-update")
+                               else "system-software-update")
             self.get_style_context().add_class("gu")
-            prov = Gtk.CssProvider()
-            prov.load_from_data(css.encode())
-            Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov,
-                                                     Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            M.aplicar(self, css)
             tela = self.get_screen()
             if os.environ.get("GURIM_APPS_TRANSLUCIDOS") == "1" and tela.get_rgba_visual() is not None \
                     and tela.is_composited():
@@ -567,8 +922,9 @@ def janela():
             self.btn_procurar.set_tooltip_text("Procurar atualizações agora")
             self.btn_procurar.connect("clicked", lambda *_: self.procurar(True))
             barra.pack_start(self.btn_procurar)
+            barra.pack_end(self.botao_avisos())
             AP.botao(barra, self)
-            AP.preparar(self, barra, "gu")
+            AP.preparar(self, barra, "gu", menus="motor")
 
             raiz = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
             rolagem = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
@@ -581,9 +937,38 @@ def janela():
             self.registro.get_style_context().add_class("gu-registro")
             rol_reg = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, margin=16)
             rol_reg.add(self.registro)
-            self.abas = Gtk.Notebook(show_border=False)
+            self.abas = Gtk.Notebook(show_border=False, scrollable=True)
+
+            def rolavel(pagina):
+                r = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                       vscrollbar_policy=Gtk.PolicyType.AUTOMATIC)
+                r.add(pagina)
+                return r
             self.abas.append_page(rolagem, Gtk.Label(label="Atualizações"))
-            self.abas.append_page(rol_reg, Gtk.Label(label="Registro"))
+            import gurim_fontes_aba
+            self.abas.append_page(rolavel(gurim_fontes_aba.AbaFontes(self, AJUDANTE_FONTES)), Gtk.Label(label="Fontes"))
+            import gurim_drivers_aba
+            self.abas.append_page(rolavel(gurim_drivers_aba.AbaDrivers(self, AJUDANTE_DRIVERS)), Gtk.Label(label="Drivers"))
+            self.abas.append_page(rolavel(gurim_drivers_aba.AbaKernels(self, AJUDANTE_DRIVERS)), Gtk.Label(label="Kernels"))
+            import gurim_limpeza_aba
+            self.limpeza = gurim_limpeza_aba.AbaLimpeza(self, AJUDANTE_LIMPEZA)
+            self.abas.append_page(rolavel(self.limpeza), Gtk.Label(label="Limpeza"))
+            self.registro_indice = self.abas.append_page(rol_reg, Gtk.Label(label="Registro"))
+            sobre = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=20,
+                            valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
+            icone = Gtk.Image.new_from_icon_name(self.get_icon_name(), Gtk.IconSize.DIALOG)
+            icone.set_pixel_size(72)
+            sobre.add(icone)
+            sobre.add(rotulo("Gurim Update", "gu-titulo", xalign=0.5))
+            sobre.add(rotulo(f"Versão {VERSAO}", "gu-sub", xalign=0.5))
+            resumo = rotulo("Gerencie atualizações, aplicativos, drivers e versões do Gurim OS.", xalign=0.5)
+            resumo.set_justify(Gtk.Justification.CENTER)
+            resumo.set_max_width_chars(48)
+            sobre.add(resumo)
+            sobre.add(Gtk.LinkButton.new_with_label(
+                "https://github.com/eritongrnascimento-svg/gurim-update", "Código-fonte no GitHub"))
+            sobre.add(rotulo("Gurim OS  ·  GNU GPL v3", "gu-sub", xalign=0.5))
+            self.abas.append_page(rolavel(sobre), Gtk.Label(label="Sobre"))
             raiz.pack_start(self.abas, True, True, 0)
 
             rodape = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=18, margin_top=6)
@@ -596,10 +981,12 @@ def janela():
             self.btn_versao.get_style_context().add_class("gu-secundario")
             self.btn_versao.set_direction(Gtk.ArrowType.UP)
             menu = Gtk.Menu()
-            for texto, f in (("Instalar uma versão nova (ISO), sem formatar…", self.nova_versao),
-                             ("Voltar para a versão anterior (Btrfs)", lambda: self.rodar_sistema(["--desfazer"])),
+            for texto, f in (("Procurar versão nova no servidor do Gurim", lambda: self.procurar(False)),
+                             ("Voltar para a versão estável (servidor do Gurim)…", self.voltar_ota),
+                             ("Instalar uma versão nova (ISO), sem formatar…", self.nova_versao),
+                             ("Voltar para a versão anterior", lambda: self.rodar_sistema(["--desfazer"])),
                              ("Reinstalar o que faltou depois da atualização", lambda: self.rodar_sistema(["--reinstalar"])),
-                             ("Apagar as cópias antigas do sistema (Btrfs)", lambda: self.rodar_sistema(["--limpar"]))):
+                             ("Apagar as cópias antigas do sistema", lambda: self.rodar_sistema(["--limpar"]))):
                 it = Gtk.MenuItem(label=texto)
                 it.connect("activate", lambda _i, f=f: f())
                 menu.append(it)
@@ -615,12 +1002,93 @@ def janela():
             linha.pack_end(self.btn_simular, False, False, 0)
             rodape.pack_start(linha, False, False, 0)
             raiz.pack_end(rodape, False, False, 0)
+            # Simular/Instalar só valem na aba Atualizações
+            self.abas.connect("switch-page", lambda _n, _p, i: [b.set_visible(i == 0) for b in
+                                                                (self.btn_simular, self.btn_instalar)])
             AP.adicionar(self, raiz)
             self.lev = None
             self.marcas = {}
             self.resposta = None
             self.show_all()
             self.procurar(True)
+
+        # ---------------- avisos de atualização (sino)
+        def botao_avisos(self):
+            self.btn_avisos = Gtk.MenuButton()
+            self.icone_avisos = Gtk.Image()
+            self.btn_avisos.add(self.icone_avisos)
+            pop = Gtk.Popover()
+            pop.get_style_context().add_class("gu-avisos")
+            caixa = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin=14)
+            linha = Gtk.Box(spacing=14)
+            linha.pack_start(rotulo("<b>Avisar quando houver atualizações</b>", markup=True, wrap=False),
+                             True, True, 0)
+            self.sw_avisos = Gtk.Switch(active=avisos_ligados(), valign=Gtk.Align.CENTER)
+            self.sw_avisos.connect("notify::active", lambda sw, _p: self.mudar_avisos(sw.get_active()))
+            linha.pack_end(self.sw_avisos, False, False, 0)
+            caixa.pack_start(linha, False, False, 0)
+            dica = rotulo("Confere em segundo plano 10 minutos depois de entrar e a cada 6 horas, em "
+                          "prioridade mínima. As demais atualizações exigem sua confirmação.", "gu-sub")
+            dica.set_max_width_chars(46)
+            caixa.pack_start(dica, False, False, 0)
+            if os.path.exists("/usr/libexec/gurim-update-novidades"):
+                linha = Gtk.Box(spacing=14)
+                linha.pack_start(rotulo("<b>Mostrar novidades do repositório</b>", markup=True, wrap=False),
+                                 True, True, 0)
+                sw_nov = Gtk.Switch(active=novidades_ligadas(), valign=Gtk.Align.CENTER)
+                sw_nov.connect("notify::active", lambda sw, _p: definir_novidades(sw.get_active()))
+                linha.pack_end(sw_nov, False, False, 0)
+                caixa.pack_start(linha, False, False, 0)
+                dica = rotulo("App novo ou atualizado no repositório do Gurim: o Gurim aparece voando com um "
+                              "balão, no máximo uma vez a cada 2 horas.", "gu-sub")
+                dica.set_max_width_chars(46)
+                caixa.pack_start(dica, False, False, 0)
+            if os.path.isfile("/usr/lib/systemd/system/gurim-update-auto.timer"):
+                linha = Gtk.Box(spacing=12)
+                linha.pack_start(rotulo("Atualizar só o Gurim Update automaticamente"), True, True, 0)
+                auto = Gtk.Switch(active=not os.path.exists("/etc/gurim/update-auto-desligado"))
+                auto.connect("state-set", self.mudar_auto)
+                linha.pack_end(auto, False, False, 0)
+                caixa.pack_start(linha, False, False, 0)
+            caixa.show_all()
+            pop.add(caixa)
+            self.btn_avisos.set_popover(pop)
+            self.mostrar_avisos()
+            return self.btn_avisos
+
+        def mudar_auto(self, sw, ligado):
+            if sw.get_state() == ligado:
+                return False
+            sw.set_sensitive(False)
+            def concluir():
+                estado = not os.path.exists("/etc/gurim/update-auto-desligado")
+                sw.set_state(estado)
+                sw.set_sensitive(True)
+                if estado != ligado:
+                    self.erro("A alteração da atualização automática não foi autorizada ou falhou.")
+                return False
+            def aplicar():
+                try:
+                    subprocess.run(["pkexec", "/usr/libexec/gurim-update-inicializacao",
+                                    "auto", "sim" if ligado else "nao"], check=False)
+                finally:
+                    GLib.idle_add(concluir)
+            threading.Thread(target=aplicar, daemon=True).start()
+            return True
+
+        def mostrar_avisos(self):
+            ligado = avisos_ligados()
+            self.icone_avisos.set_from_icon_name("notifications-symbolic" if ligado else
+                                                 "notifications-disabled-symbolic", Gtk.IconSize.BUTTON)
+            self.btn_avisos.set_tooltip_text("Avisos de atualização: " + ("ligados" if ligado else "desligados"))
+
+        def mudar_avisos(self, ligar):
+            if ligar == avisos_ligados():
+                return
+            threading.Thread(target=lambda: (definir_avisos(ligar), GLib.idle_add(self.mostrar_avisos)),
+                             daemon=True).start()
+            self.status.set_text("Avisos de atualização " + ("ligados." if ligar else "desligados: abra o "
+                                                             "Gurim Update para ver o que há de novo."))
 
         # ---------------- registro
         def registrar(self, texto):
@@ -670,6 +1138,12 @@ def janela():
             c.pack_start(rotulo("O Gurim nunca atualiza sozinho. Escolha o que instalar: o que pode quebrar "
                                 "a área de trabalho, o vídeo ou a partida do sistema vem desmarcado.",
                                 "gu-sub"), False, False, 0)
+            ota = lev.get("ota") or {}
+            sit = ota.get("sit") or {}
+            if sit.get("atualizar"):
+                c.pack_start(self.cartao_ota(sit), False, False, 4)
+            elif ota.get("erro"):
+                c.pack_start(rotulo("Servidor de atualização do Gurim: " + ota["erro"], "gu-sub"), False, False, 0)
             pendentes = ler_pendentes()
             if pendentes:   # a atualização por ISO não conseguiu reinstalar estes (ex.: sem internet)
                 card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -686,6 +1160,25 @@ def janela():
                     dispensar(p)
                     self.mostrar(self.lev)
                 botoes.pack_start(botao("Não quero de volta", "gu-secundario", nao_quero), False, False, 0)
+                card.pack_start(botoes, False, False, 0)
+                c.pack_start(card, False, False, 4)
+            metade = pacotes_pela_metade()
+            if metade:   # uma atualização anterior parou no meio: nenhuma outra passa até terminar
+                card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+                card.get_style_context().add_class("gu-card")
+                card.get_style_context().add_class("perigo")
+                card.pack_start(rotulo("<b>Uma atualização anterior ficou pela metade</b>", markup=True),
+                                False, False, 0)
+                card.pack_start(rotulo(" ".join(metade), "gu-pacote"), False, False, 0)
+                card.pack_start(rotulo("Enquanto a configuração destes pacotes não terminar, as próximas "
+                                       "atualizações falham. O reparo termina o que faltou, sem remover nada.",
+                                       "gu-sub"), False, False, 0)
+                botoes = Gtk.Box(spacing=8)
+                botoes.pack_start(botao("Reparar agora", "gu-primario",
+                                        lambda: self.reparar(("reparar", "pendentes", []))), False, False, 0)
+                botoes.pack_start(botao("Reinstalar estes pacotes", "gu-secundario",
+                                        lambda m=metade: self.reparar(("reparar", "reinstalar", m))),
+                                  False, False, 0)
                 card.pack_start(botoes, False, False, 0)
                 c.pack_start(card, False, False, 4)
             if lev["erro"]:
@@ -715,6 +1208,59 @@ def janela():
             c.show_all()
             self.btn_procurar.set_sensitive(True)
             self.contar()
+
+        def cartao_ota(self, sit):
+            e = sit["atualizar"]
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            card.get_style_context().add_class("gu-card")
+            card.get_style_context().add_class("marcado")
+            card.pack_start(rotulo("VERSÃO NOVA DO SISTEMA", "gu-rotulo"), False, False, 0)
+            nome = e.get("nome") or f"Gurim OS {e['versao']}"
+            card.pack_start(rotulo(f"<b>{GLib.markup_escape_text(nome)}</b>", markup=True), False, False, 0)
+            tam = sit.get("atualizar_tamanho")
+            card.pack_start(rotulo(f"Você está na {sit.get('instalada') or '?'} · {e['versao']} no servidor"
+                                   + (f" · download de {tam / 1024 ** 3:.1f} GB" if tam else ""), "gu-sub"),
+                            False, False, 0)
+            card.pack_start(rotulo("Seus arquivos, contas, apps, Flatpaks e configurações ficam. Tudo é conferido "
+                                   "(assinatura e SHA-256) antes de mexer no sistema; a versão atual fica "
+                                   "guardada para voltar (Btrfs e EXT4). Vale no próximo boot.", "gu-sub"), False, False, 0)
+            botoes = Gtk.Box(spacing=8)
+            botoes.pack_start(botao("Baixar e instalar", "gu-primario", lambda: self.instalar_ota(sit, "recente")),
+                              False, False, 0)
+            card.pack_start(botoes, False, False, 0)
+            return card
+
+        def instalar_ota(self, sit, canal):
+            e = sit["atualizar"] if canal == "recente" else sit["voltar"]
+            tam = sit.get(("atualizar" if canal == "recente" else "voltar") + "_tamanho")
+            nome = e.get("nome") or f"Gurim OS {e['versao']}"
+            texto = ((f"Baixa {tam / 1024 ** 3:.1f} GB do servidor do Gurim, " if tam else "Baixa do servidor do Gurim, ")
+                     + "confere tudo e instala sem formatar. Seus arquivos, contas, apps e configurações ficam. "
+                     "A versão atual fica guardada para voltar (Btrfs e EXT4). Vale no próximo boot. Se a internet cair, "
+                     "o download continua de onde parou na próxima vez.")
+            if canal == "estavel":
+                texto = "Volta para a versão estável anterior. " + texto
+            if not self.confirmar(("Voltar para " if canal == "estavel" else "Instalar ") + nome + "?", texto,
+                                  "Voltar de versão" if canal == "estavel" else "Baixar e instalar"):
+                return
+            args = ["--ota", canal, "--esperar", e["versao"]]
+            if canal == "estavel":
+                args.append("--forcar")
+            self.rodar_sistema(args)
+
+        def voltar_ota(self):
+            sit = ((self.lev or {}).get("ota") or {}).get("sit") or {}
+            if not sit.get("voltar"):
+                est = None
+                try:
+                    import gurim_ota as O
+                    est = O.ler_canais(trabalho=os.path.join(CACHE, "ota"))["canais"]["estavel"]["versao"]
+                except Exception:
+                    pass
+                self.erro(f"A versão estável do servidor ({est}) não é anterior à sua ({sit.get('instalada') or '?'})."
+                          if est else "Não deu para ler o servidor de atualização agora.")
+                return
+            self.instalar_ota(sit, "estavel")
 
         def cartao(self, g):
             card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -846,15 +1392,47 @@ def janela():
                 return
             flatpaks = [i[3] for g in sel if g["id"] == "flatpak" for i in g["itens"]]
             gurim = [i[3] for g in sel if g["id"] == "gurim" for i in g["itens"]]
+            self.comecar_instalacao(apt, flatpaks, gurim, altos)
+
+        def comecar_instalacao(self, apt, flatpaks, gurim, altos):
+            self.ultima = (apt, flatpaks, gurim, altos)   # o reparo tenta esta mesma seleção de novo
             self.ocupado("Preparando…")
             self.progresso.set_fraction(0)
             self.progresso.show()
             threading.Thread(target=self.tarefa_instalar, args=(apt, flatpaks, gurim, altos),
                              daemon=True).start()
 
+        def rodar_ajudante(self, args, prog=None):
+            """Roda o ajudante root com a saída e os erros juntos (lidos numa linha só: um stderr cheio
+            não trava mais o app) e devolve (código, texto da saída)."""
+            p = subprocess.Popen(["pkexec", AJUDANTE, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 text=True, encoding="utf-8", errors="replace")
+            saida = []
+            for linha in p.stdout:
+                m = re.match(r"^(?:pmstatus|dlstatus):[^:]*:([\d.]+):(.*)", linha)
+                if m:
+                    if prog:
+                        prog(float(m.group(1)) / 100)
+                    GLib.idle_add(self.status.set_text, m.group(2).strip()[:120])
+                    continue
+                if linha.startswith("gurim-reparo:"):
+                    GLib.idle_add(self.status.set_text, "Consertando: " + linha.split(":", 1)[1].strip()[:110])
+                elif linha.startswith("gurim-limpeza:"):
+                    GLib.idle_add(self.status.set_text, "Limpando: " + linha.split(":", 1)[1].strip()[:110])
+                saida.append(linha)
+                self.registrar(linha)
+            return p.wait(), "".join(saida)
+
         def tarefa_instalar(self, apt, flatpaks, gurim, altos):
             erros = []
+            self.registro_tentativa = ""
             partes = [p for p in (apt, flatpaks, gurim) if p]
+            # Limpeza depois de atualizar (padrão ligado, aba Limpeza): vai junto da última chamada root,
+            # com a mesma senha. Os apps do Gurim vão depois do apt, então eles levam a limpeza se houver.
+            import gurim_limpeza_aba
+            limpar = gurim_limpeza_aba.limpar_depois_ligado()
+            limpar_apt = ["--limpar"] if limpar and apt and not gurim else []
+            limpar_gurim = ["--limpar"] if limpar and gurim else []
             peso = 1.0 / max(1, len(partes))
             base = 0.0
 
@@ -862,21 +1440,13 @@ def janela():
                 GLib.idle_add(self.progresso.set_fraction, min(1.0, base + f * peso))
             if apt:
                 GLib.idle_add(self.status.set_text, f"Atualizando {len(apt)} pacote(s) do sistema…")
-                p = subprocess.Popen(["pkexec", AJUDANTE, "--apt", *apt], stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, text=True)
                 self.registrar(f"== Sistema (APT): {' '.join(apt)}")
-                for linha in p.stdout:
-                    m = re.match(r"^(?:pmstatus|dlstatus):[^:]*:([\d.]+):(.*)", linha)
-                    if m:
-                        prog(float(m.group(1)) / 100)
-                        GLib.idle_add(self.status.set_text, m.group(2).strip()[:120])
-                    else:
-                        self.registrar(linha)
-                err = p.stderr.read()
-                if err.strip():
-                    self.registrar(err)
-                if p.wait():
-                    erros.append("Sistema: " + ((err.strip().splitlines() or ["cancelado"])[-1]))
+                codigo, saida = self.rodar_ajudante([*limpar_apt, "--apt", *apt], prog)
+                self.registro_tentativa += saida
+                if codigo:
+                    ultimas = [l for l in saida.strip().splitlines() if l.startswith(("E:", "Erro"))]
+                    erros.append("Sistema: " + ((ultimas or saida.strip().splitlines() or
+                                                 ["cancelado (senha não informada?)"])[-1]))
                 base += peso
             if flatpaks:
                 GLib.idle_add(self.status.set_text, f"Atualizando {len(flatpaks)} app(s) Flatpak…")
@@ -884,6 +1454,7 @@ def janela():
                 r = subprocess.run(["flatpak", "update", "-y", "--noninteractive", *flatpaks],
                                    capture_output=True, text=True)
                 self.registrar(r.stdout + r.stderr)
+                self.registro_tentativa += r.stdout + r.stderr
                 if r.returncode:
                     erros.append("Flatpak: " + ((r.stderr.strip().splitlines() or ["falhou"])[-1]))
                 base += peso
@@ -896,12 +1467,12 @@ def janela():
                         arquivos.append(baixar_pacote(app, lambda f, i=i: prog((i + f) / len(gurim))))
                     GLib.idle_add(self.status.set_text, "Instalando os apps do Gurim…")
                     self.registrar("== Apps do Gurim: " + " ".join(os.path.basename(a) for a in arquivos))
-                    r = subprocess.run(["pkexec", AJUDANTE, *arquivos], capture_output=True, text=True)
-                    self.registrar(r.stdout + r.stderr)
+                    codigo, saida = self.rodar_ajudante([*limpar_gurim, *arquivos])
+                    self.registro_tentativa += saida
                     for f in arquivos:
                         os.unlink(f)
-                    if r.returncode:
-                        erros.append("Apps do Gurim: " + ((r.stderr.strip().splitlines() or ["cancelado"])[-1]))
+                    if codigo:
+                        erros.append("Apps do Gurim: " + ((saida.strip().splitlines() or ["cancelado"])[-1]))
                 except Exception as e:
                     erros.append(f"Apps do Gurim: {e}")
             GLib.idle_add(self.terminou, erros, altos)
@@ -909,7 +1480,7 @@ def janela():
         def terminou(self, erros, altos):
             self.progresso.hide()
             if erros:
-                self.erro("\n".join(erros))
+                self.janela_reparo(erros, diagnosticar(self.registro_tentativa))
             elif altos:
                 d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.INFO,
                                       buttons=Gtk.ButtonsType.OK, text="Atualização concluída")
@@ -918,6 +1489,116 @@ def janela():
                 d.run()
                 d.destroy()
             self.procurar(False)
+
+        # ---------------- reparo
+        def janela_reparo(self, erros, problemas):
+            """O que deu errado, em português simples, e o que fazer: cada problema com os botões dele."""
+            self.btn_procurar.set_sensitive(True)
+            self.contar()
+            d = Gtk.Dialog(title="Reparar a atualização", transient_for=self, modal=True)
+            d.set_default_size(640, -1)
+            d.get_style_context().add_class("gu")
+            d.get_style_context().add_class("opaco")
+            area = d.get_content_area()
+            area.set_spacing(10)
+            for m in ("start", "end", "top", "bottom"):
+                getattr(area, "set_margin_" + m)(18)
+            area.pack_start(rotulo("REPARO", "gu-rotulo"), False, False, 0)
+            area.pack_start(rotulo("A atualização não foi concluída", "gu-titulo"), False, False, 0)
+            if "gurim-reparo:" in self.registro_tentativa:
+                area.pack_start(rotulo("O Gurim já tentou consertar sozinho uma vez (terminar o que ficou pela "
+                                       "metade e instalar de novo). Falta escolher o que fazer:", "gu-sub"),
+                                False, False, 0)
+            escolha = {}
+
+            def escolher(acao):
+                escolha["acao"] = acao
+                d.response(Gtk.ResponseType.OK)
+            for p in problemas:
+                card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+                card.get_style_context().add_class("gu-card")
+                card.get_style_context().add_class("perigo")
+                card.pack_start(rotulo(f"<b>{esc(p['titulo'])}</b>", markup=True), False, False, 0)
+                card.pack_start(rotulo(p["texto"], "gu-sub"), False, False, 0)
+                if p["pacotes"]:
+                    card.pack_start(rotulo(" ".join(p["pacotes"]), "gu-pacote"), False, False, 0)
+                botoes = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, column_spacing=8, row_spacing=8,
+                                     max_children_per_line=3)
+                for i, (texto, acao) in enumerate(p["acoes"]):
+                    if acao[0] == "pular" and not acao[1:]:
+                        acao = ("pular", p["pacotes"])
+                    botoes.add(botao(texto, "gu-primario" if i == 0 else "gu-secundario",
+                                     lambda a=acao: escolher(a)))
+                card.pack_start(botoes, False, False, 0)
+                area.pack_start(card, False, False, 0)
+            if not problemas:
+                area.pack_start(rotulo("\n".join(erros), "gu-pacote"), False, False, 0)
+                botoes = Gtk.Box(spacing=8)
+                botoes.pack_start(botao("Tentar de novo", "gu-primario", lambda: escolher(("repetir",))),
+                                  False, False, 0)
+                area.pack_start(botoes, False, False, 0)
+            rodape = Gtk.Box(spacing=8)
+            rodape.pack_start(botao("Ver o registro completo", "gu-secundario",
+                                    lambda: escolher(("registro",))), False, False, 0)
+            rodape.pack_end(botao("Fechar", "gu-secundario", lambda: d.response(Gtk.ResponseType.CLOSE)),
+                            False, False, 0)
+            area.pack_end(rodape, False, False, 6)
+            d.show_all()
+            d.run()
+            d.destroy()
+            if "acao" in escolha:
+                self.reparar(escolha["acao"], repetir=True)
+
+        def reparar(self, acao, repetir=False):
+            """Uma ação da janela de reparo (ou do aviso de pacote pela metade). Com repetir, a mesma
+            seleção é instalada de novo depois do reparo."""
+            ultima = getattr(self, "ultima", None) if repetir else None
+            if acao[0] == "registro":
+                self.abas.set_current_page(self.registro_indice)
+                return
+            if acao[0] == "pular":
+                fora = set(acao[1] if len(acao) > 1 else [])
+                if ultima and fora:
+                    apt, flatpaks, gurim, altos = ultima
+                    apt = [n for n in apt if n not in fora]
+                    if apt or flatpaks or gurim:
+                        self.comecar_instalacao(apt, flatpaks, gurim, altos)
+                        return
+                self.procurar(False)
+                return
+            if acao[0] == "repetir":
+                if ultima:
+                    self.comecar_instalacao(*ultima)
+                return
+            _r, tipo, pacotes = acao
+            if tipo == "sobrescrever" and not self.confirmar(
+                    "Deixar um pacote substituir arquivos de outro?",
+                    "Use só quando os dois pacotes são versões do mesmo programa ou um substitui o outro. "
+                    "Pacotes: " + ", ".join(pacotes), "Substituir"):
+                return
+            self.ocupado("Reparando…")
+            self.progresso.set_fraction(0)
+            self.progresso.show()
+
+            def tarefa():
+                self.registrar(f"== Reparo: {tipo} {' '.join(pacotes)}".rstrip())
+                codigo, saida = self.rodar_ajudante(["--reparar", tipo, *pacotes],
+                                                    lambda f: GLib.idle_add(self.progresso.set_fraction, f))
+                GLib.idle_add(self.reparo_terminou, codigo, saida, ultima)
+            threading.Thread(target=tarefa, daemon=True).start()
+
+        def reparo_terminou(self, codigo, saida, ultima):
+            self.progresso.hide()
+            if codigo == 0:
+                if ultima:
+                    self.status.set_text("Reparo concluído. Instalando a seleção de novo…")
+                    self.comecar_instalacao(*ultima)
+                else:
+                    self.status.set_text("Reparo concluído.")
+                    self.procurar(False)
+                return
+            self.registro_tentativa = saida
+            self.janela_reparo(["O reparo também falhou."], diagnosticar(saida))
 
         def erro(self, texto):
             d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.ERROR,
@@ -945,7 +1626,7 @@ def janela():
             if not iso:
                 return
             if not self.confirmar("Instalar uma versão nova do Gurim OS?",
-                                  "Seus arquivos, contas, apps, Flatpaks e configurações ficam. No Btrfs o sistema "
+                                  "Seus arquivos, contas, apps, Flatpaks e configurações ficam. No Btrfs e no EXT4 o sistema "
                                   "atual fica guardado e dá para voltar depois. Vale no próximo boot.\n\n" + iso,
                                   "Continuar"):
                 return
@@ -966,9 +1647,12 @@ def janela():
         def painel_sistema(self, args):
             self.limpar()
             c = self.conteudo
-            iso = args[:1] == ["--iso"]
+            iso = args[:1] in (["--iso"], ["--ota"])
+            self.sis_ota = args[:1] == ["--ota"]
+            self.sis_lista = ETAPAS_OTA if self.sis_ota else ETAPAS_ISO
             titulo = {"--desfazer": "Voltando para a versão anterior", "--limpar": "Apagando as cópias antigas",
-                      "--reinstalar": "Reinstalando o que faltou"}
+                      "--reinstalar": "Reinstalando o que faltou",
+                      "--ota": "Voltando para a versão estável" if "estavel" in args else "Baixando e instalando a versão nova"}
             c.pack_start(rotulo("VERSÃO DO SISTEMA", "gu-rotulo"), False, False, 0)
             c.pack_start(rotulo(titulo.get(args[0], "Instalando a versão nova") if args else "Versão do sistema",
                                 "gu-titulo"), False, False, 0)
@@ -976,7 +1660,7 @@ def janela():
             card.get_style_context().add_class("gu-card")
             self.sis_etapas = []
             if iso:
-                for _p, _f, nome in ETAPAS_ISO:
+                for _p, _f, nome in self.sis_lista:
                     l = rotulo("○  " + nome, "gu-etapa")
                     card.pack_start(l, False, False, 0)
                     self.sis_etapas.append((l, nome))
@@ -990,7 +1674,7 @@ def janela():
             c.pack_start(card, False, False, 8)
             c.pack_start(rotulo("O passo a passo completo fica na aba Registro.", "gu-sub"), False, False, 0)
             c.show_all()
-            self.sis_inicio, self.sis_alvo, self.sis_rodando = time.monotonic(), 0.02, True
+            self.sis_inicio, self.sis_alvo, self.sis_rodando = time.monotonic(), 0.0 if self.sis_ota else 0.02, True
             GLib.timeout_add(400, self.sis_tique)
 
         def sis_tique(self):
@@ -1007,10 +1691,11 @@ def janela():
             return True
 
         def sis_etapa(self, etapa):
-            for i, (prefixo, _f, _n) in enumerate(ETAPAS_ISO):
+            lista = self.sis_lista
+            for i, (prefixo, _f, _n) in enumerate(lista):
                 if etapa.startswith(prefixo) and self.sis_etapas:
                     self.sis_atual = i
-                    self.sis_alvo = ETAPAS_ISO[i + 1][1] if i + 1 < len(ETAPAS_ISO) else 0.99
+                    self.sis_alvo = lista[i + 1][1] if i + 1 < len(lista) else 0.99
                     for j, (l, nome) in enumerate(self.sis_etapas):
                         st = l.get_style_context()
                         st.remove_class("feita"); st.remove_class("atual")
@@ -1066,9 +1751,20 @@ def janela():
                         p.stdin.flush()
                         self.registrar("  → " + ("SIM" if self.resposta else "não"))
                         continue
+                    if linha.startswith("@@BAIXANDO "):
+                        _, f_, *txt = linha.split(" ", 2)
+                        try:
+                            frac = FATIA_DOWNLOAD * min(1.0, float(f_))
+                        except ValueError:
+                            continue
+                        rotulo_ = (txt[0] if txt else "Baixando") + f"  ({float(f_) * 100:.0f}%)"
+                        GLib.idle_add(self.sis_copia, frac, rotulo_)
+                        continue   # andamento do download: só a barra, não enche o registro
                     m = re.search(r"(\d{1,3})%", linha)
-                    if copiando and m and re.match(r"^\s*[\d,.]+\s", linha):
+                    if copiando and m and re.match(r"^\s*[\d,.]+B?\s", linha):
                         frac = 0.12 + 0.58 * min(100, int(m.group(1))) / 100
+                        if getattr(self, "sis_ota", False):
+                            frac = FATIA_DOWNLOAD + frac * (1 - FATIA_DOWNLOAD)
                         GLib.idle_add(self.sis_copia, frac, f"Copiando o sistema novo: {m.group(1)}%  ({linha.split()[0]})")
                         continue   # porcentagem do rsync: só a barra, não enche o registro
                     self.registrar(linha)
@@ -1079,13 +1775,15 @@ def janela():
                         copiando = etapa.startswith("Copiando o sistema")
                         GLib.idle_add(self.status.set_text, etapa[:140])
                         GLib.idle_add(self.sis_etapa, etapa)
-                        for prefixo, frac, _nome in ETAPAS_ISO:
+                        for prefixo, frac, _nome in getattr(self, "sis_lista", ETAPAS_ISO):
                             if etapa.startswith(prefixo):
                                 GLib.idle_add(self.progresso.set_fraction, frac)
                     elif linha.lstrip().startswith("✗"):
                         erro = linha.lstrip()[1:].strip()
                     elif linha.lstrip().startswith("✓"):
-                        fim = linha.lstrip()[1:].strip()
+                        mensagem = linha.lstrip()[1:].strip()
+                        if not fim or "reinicie" not in fim.lower():
+                            fim = mensagem
             codigo = p.wait()
             GLib.idle_add(self.sistema_terminou, codigo, erro, fim)
 
@@ -1129,5 +1827,8 @@ if __name__ == "__main__":
         verificar_em_segundo_plano()
     elif "--listar" in sys.argv:
         listar()
+    elif "--instalar" in sys.argv or "--instalar-tudo" in sys.argv:
+        pos = sys.argv.index("--instalar") + 1 if "--instalar" in sys.argv else len(sys.argv)
+        sys.exit(instalar_terminal([n for n in sys.argv[pos:] if not n.startswith("--")]))
     else:
         sys.exit(janela())

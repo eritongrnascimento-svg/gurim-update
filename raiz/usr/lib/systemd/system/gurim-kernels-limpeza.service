@@ -1,0 +1,11 @@
+[Unit]
+Description=Gurim Update: limpeza automática de kernels antigos
+After=network-online.target
+ConditionPathExists=/etc/gurim/kernels-limpeza.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/gurim-update-inicializacao limpar
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=30min

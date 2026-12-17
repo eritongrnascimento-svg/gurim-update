@@ -1,0 +1,207 @@
+#!/usr/bin/python3 -I
+"""Gurim Update — fontes de software, parte que roda como root (via pkexec).
+
+  gurim-update-fontes lote <arquivo.json>
+
+O arquivo traz uma lista de operações, feitas em ordem e com uma senha só:
+  {"op": "gravar",  "destino": "/etc/apt/sources.list.d/<nome>.sources|.list", "conteudo": "..."}
+  {"op": "remover", "destino": "/etc/apt/sources.list.d/<nome>.sources|.list"}
+  {"op": "chave",   "nome": "<nome>", "dados": "<chave PGP em texto>", "impressao": "<ID ou impressão>"}
+  {"op": "atualizar"}                       apt-get update (saída na tela)
+
+Tudo é validado aqui de novo (o app do usuário não é confiável): só arquivos dentro de
+/etc/apt/sources.list.d (ou o /etc/apt/sources.list), sem opções que desligam a conferência de
+assinatura (trusted=yes, Allow-Insecure...), chaves conferidas pelo gpg. Chave nova só em
+/etc/apt/keyrings (nunca nas globais, que valem para todo repositório) e, quando o lote diz qual
+chave pediu ("impressao"), só se o gpg achar essa chave no arquivo. Signed-By só aponta para pastas
+do root (uma chave numa pasta do usuário deixaria qualquer programa dele mudar a assinatura aceita).
+O que é trocado ou removido vai antes para /var/backups/gurim-fontes. Autocontido: não importa nada de fora.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+PASTA = "/etc/apt/sources.list.d"
+PRINCIPAL = "/etc/apt/sources.list"
+CHAVES = "/etc/apt/keyrings"
+PASTAS_CHAVES = ("/etc/apt/keyrings/", "/usr/share/keyrings/", "/etc/apt/trusted.gpg.d/")
+COPIAS = "/var/backups/gurim-fontes"
+NOME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
+CAMPOS = {"Types", "URIs", "Suites", "Components", "Signed-By", "Enabled", "Architectures", "Languages",
+          "Targets", "PDiffs", "By-Hash", "Check-Valid-Until", "Snapshot", "X-Repolib-Name"}
+OPCOES_LIST = {"arch", "signed-by", "lang", "target", "pdiffs", "by-hash"}
+LINHA = re.compile(r"^(#\s*)?(deb|deb-src)\s+(\[[^\]]*\]\s+)?(https?|ftp|file|mirror\+https?|cdrom):\S+\s+\S+(\s+\S+)*\s*$")
+
+
+def falhar(msg, codigo=2):
+    print("erro: " + msg, file=sys.stderr, flush=True)
+    sys.exit(codigo)
+
+
+def destino_valido(caminho):
+    caminho = os.path.normpath(caminho)
+    if caminho == PRINCIPAL:
+        return caminho
+    pasta, nome = os.path.split(caminho)
+    base, ext = os.path.splitext(nome)
+    if pasta != PASTA or ext not in (".list", ".sources") or not NOME.match(base):
+        falhar(f"destino não permitido: {caminho}")
+    return caminho
+
+
+def chave_permitida(valor, n):
+    for c in valor.replace(",", " ").split():
+        if not c.startswith("/") or not os.path.normpath(c).startswith(PASTAS_CHAVES):
+            falhar(f"linha {n}: a chave precisa estar em {', '.join(PASTAS_CHAVES)}")
+
+
+def validar_sources(texto):
+    em_chave = False
+    for n, linha in enumerate(texto.splitlines(), 1):
+        if not linha.strip() or linha.lstrip().startswith("#"):
+            em_chave = False if not linha.strip() else em_chave
+            continue
+        if linha[0] in " \t":
+            if not em_chave:
+                falhar(f"linha {n}: continuação fora do Signed-By")
+            continue
+        campo, sep, valor = linha.partition(":")
+        campo = campo.strip()
+        if not sep or campo not in CAMPOS:
+            falhar(f"linha {n}: campo não permitido: {campo}")
+        if campo == "URIs" and not all(re.match(r"^(https?|ftp|file|mirror\+https?|cdrom):", u) for u in valor.split()):
+            falhar(f"linha {n}: endereço inválido")
+        if campo == "Signed-By" and valor.strip():
+            chave_permitida(valor, n)
+        em_chave = campo == "Signed-By"
+
+
+def validar_list(texto):
+    for n, linha in enumerate(texto.splitlines(), 1):
+        s = linha.strip()
+        if not s or (s.startswith("#") and not re.match(r"^#\s*deb(-src)?\s", s)):
+            continue
+        if not LINHA.match(s):
+            falhar(f"linha {n}: não é uma linha de repositório")
+        m = re.search(r"\[([^\]]*)\]", s)
+        for par in (m.group(1).split() if m else []):
+            k, _, v = par.partition("=")
+            if k not in OPCOES_LIST:
+                falhar(f"linha {n}: opção não permitida: {par}")
+            if k == "signed-by":
+                chave_permitida(v, n)
+
+
+def guardar(caminho):
+    if os.path.exists(caminho):
+        os.makedirs(COPIAS, mode=0o700, exist_ok=True)
+        shutil.copy2(caminho, os.path.join(COPIAS, os.path.basename(caminho) + time.strftime(".%Y%m%d-%H%M%S")))
+
+
+def escrever(caminho, dados, modo=0o644):
+    pasta = os.path.dirname(caminho)
+    os.makedirs(pasta, mode=0o755, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=pasta, prefix=".gurim-")
+    with os.fdopen(fd, "wb") as f:
+        f.write(dados)
+    os.chmod(tmp, modo)
+    os.replace(tmp, caminho)
+
+
+def gravar(op):
+    destino = destino_valido(op.get("destino", ""))
+    texto = op.get("conteudo", "")
+    if not isinstance(texto, str) or len(texto) > 256 * 1024:
+        falhar("conteúdo inválido")
+    (validar_sources if destino.endswith(".sources") else validar_list)(texto)
+    guardar(destino)
+    escrever(destino, texto.encode())
+    print(f"gravado: {destino}", flush=True)
+
+
+def remover(op):
+    destino = destino_valido(op.get("destino", ""))
+    if destino == PRINCIPAL:
+        falhar("o sources.list principal não é removido")
+    if os.path.exists(destino):
+        guardar(destino)
+        os.remove(destino)
+        print(f"removido: {destino} (cópia em {COPIAS})", flush=True)
+
+
+def validar_chave(op):
+    nome = op.get("nome", "")
+    dados = op.get("dados", "")
+    impressao = op.get("impressao", "")
+    if not NOME.match(nome) or not isinstance(dados, str) or "BEGIN PGP PUBLIC KEY BLOCK" not in dados \
+            or len(dados) > 256 * 1024:
+        falhar("chave inválida")
+    if op.get("global"):
+        falhar("chave global não é aceita: ela valeria para todos os repositórios")
+    if impressao and not re.fullmatch(r"[0-9A-Fa-f]{16,40}", str(impressao)):
+        falhar("impressão da chave inválida (precisa de 16 a 40 dígitos)")
+
+
+def chave(op):
+    nome, dados, impressao = op["nome"], op["dados"], str(op.get("impressao", "")).upper()
+    with tempfile.TemporaryDirectory() as casa:
+        r = subprocess.run(["gpg", "--homedir", casa, "--batch", "--with-colons", "--show-keys"],
+                           input=dados.encode(), capture_output=True)
+    if r.returncode or b"\npub:" not in b"\n" + r.stdout:
+        falhar("o gpg não reconheceu a chave")
+    impressoes = re.findall(rb"^fpr:+([0-9A-F]{40}):", r.stdout, re.M)
+    if impressao and not any(i.decode().endswith(impressao) for i in impressoes):
+        falhar(f"a chave baixada não é a {impressao} que o repositório pede")
+    caminho = os.path.join(CHAVES, nome + ".asc")
+    guardar(caminho)
+    escrever(caminho, dados.encode())
+    print(f"chave: {caminho} ({', '.join(i.decode() for i in impressoes)})", flush=True)
+
+
+def atualizar(_op):
+    print("$ apt-get update", flush=True)
+    r = subprocess.run(["apt-get", "update", "-q"], stdin=subprocess.DEVNULL,
+                       env={**os.environ, "LC_ALL": "C.UTF-8", "DEBIAN_FRONTEND": "noninteractive"})
+    if r.returncode:
+        print(f"apt-get update terminou com erro ({r.returncode})", flush=True)
+
+
+OPS = {"gravar": gravar, "remover": remover, "chave": chave, "atualizar": atualizar}
+
+
+def main(args):
+    if os.geteuid() != 0:
+        falhar("precisa rodar como root (pkexec)")
+    if len(args) != 2 or args[0] != "lote":
+        falhar(__doc__.strip().splitlines()[2].strip())
+    try:
+        with open(args[1], encoding="utf-8") as f:
+            lote = json.load(f)
+    except (OSError, ValueError) as e:
+        falhar(f"lote ilegível: {e}")
+    if not isinstance(lote, list) or len(lote) > 50:
+        falhar("lote inválido")
+    for op in lote:   # valida o lote inteiro antes de mexer em qualquer coisa
+        if not isinstance(op, dict) or op.get("op") not in OPS:
+            falhar(f"operação desconhecida: {op!r:.60}")
+        if op["op"] in ("gravar", "remover"):
+            destino = destino_valido(op.get("destino", ""))
+        if op["op"] == "chave":
+            validar_chave(op)
+        if op["op"] == "gravar":
+            texto = op.get("conteudo", "")
+            if not isinstance(texto, str) or len(texto) > 256 * 1024:
+                falhar("conteúdo inválido")
+            (validar_sources if destino.endswith(".sources") else validar_list)(texto)
+    for op in lote:
+        OPS[op["op"]](op)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

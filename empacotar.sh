@@ -29,16 +29,42 @@ Package: gurim-update
 Version: $V
 Architecture: all
 Maintainer: Gurim OS <271584996+eritongrnascimento-svg@users.noreply.github.com>
-Depends: python3, python3-gi, gir1.2-gtk-3.0, pkexec | policykit-1, rsync
-Recommends: flatpak, kdialog, btrfs-progs, libnotify-bin, squashfs-tools
+Depends: gurim-archive-keyring, python3, python3-gi, gir1.2-gtk-3.0, python3-cairo, pkexec | policykit-1, rsync, gpgv, apt, debconf, ca-certificates, dpkg-repack
+Recommends: gir1.2-gtklayershell-0.1, flatpak, gir1.2-flatpak-1.0, kdialog, btrfs-progs, libnotify-bin, squashfs-tools
 Section: admin
 Priority: optional
 Homepage: https://github.com/eritongrnascimento-svg/gurim-update
 Description: Atualizações do Gurim OS com o risco de cada uma
  Junta as atualizações do sistema (APT), do Plasma, dos apps Flatpak e dos apps do Gurim
- (releases do GitHub). Nunca instala sozinho e nunca remove pacotes. Também instala uma
- versão nova do Gurim OS a partir da ISO, sem formatar (com cópia de segurança no Btrfs).
+ (releases do GitHub). Somente o próprio Gurim Update se atualiza sozinho por padrão. Aba Limpeza: dependências sem uso, restos
+ de programas e lixo do sistema (por padrão depois de cada atualização). Também instala uma
+ versão nova do Gurim OS sem formatar (com cópia de segurança no Btrfs): pela ISO ou baixada
+ do servidor de atualização do Gurim, com assinatura e SHA-256 conferidos antes de instalar.
 EOF
+# /etc/gurim/ota.conf é conffile (o usuário pode apontar para outro servidor sem perder na atualização)
+( cd "$D" && find etc -type f 2>/dev/null | sed 's|^|/|' ) > "$D/DEBIAN/conffiles"
+[[ -s $D/DEBIAN/conffiles ]] || rm -f "$D/DEBIAN/conffiles"
+cat > "$D/DEBIAN/postinst" <<'POST'
+#!/bin/sh
+set -e
+led=/usr/lib/gurim/gurim-teclado-led
+corrigido=no
+if [ "$1" = configure ] && [ -f "$led" ] && [ ! -L "$led" ] &&
+   [ "$(stat -c '%u:%g:%a:%h' "$led")" = 0:0:644:1 ] &&
+   [ "$(sha256sum "$led" | cut -d ' ' -f1)" = 9ccda5d31ceecef12f7d2ab3c2b00dd3ba90cfbf9f3c5eb50e7f0924a461fe19 ]; then
+    chmod 0755 "$led" && corrigido=yes
+fi
+if [ "$1" = configure ] && [ -d /run/systemd/system ] && ! systemd-detect-virt --chroot --quiet; then
+    systemctl daemon-reload || true
+    if [ "$corrigido" = yes ] && systemctl is-enabled --quiet gurim-teclado.service &&
+       systemctl is-failed --quiet gurim-teclado.service; then
+        systemctl reset-failed gurim-teclado.service || true
+        systemctl start --no-block gurim-teclado.service || true
+    fi
+    systemctl start gurim-update-auto.timer || true
+fi
+POST
+chmod 755 "$D/DEBIAN/postinst"
 dpkg-deb --root-owner-group -Zxz --build "$D" "dist/gurim-update_${V}_all.deb" >/dev/null
 
 # ------------------------------------------------------------ executável (zipapp)

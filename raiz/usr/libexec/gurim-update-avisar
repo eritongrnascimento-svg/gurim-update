@@ -1,0 +1,205 @@
+#!/usr/bin/python3
+"""Gurim Update — avisa que há atualizações, sem abrir o app e sem ficar na memória.
+
+Roda pelo timer de usuário gurim-update-avisar.timer (10 min depois de entrar e a cada 6 h, em
+prioridade mínima de CPU e disco) e termina. Não baixa nem instala nada e não pede senha:
+  * sistema (APT): simula o dist-upgrade com a lista que o próprio sistema já baixa duas vezes por
+    dia (apt-daily), separando os grupos de risco alto (kernel, NVIDIA, Plasma) como o Gurim Update;
+  * apps Flatpak: `flatpak remote-ls --updates`.
+Só avisa quando aparece algo novo, ou de novo uma vez por dia se continuar pendente. Não avisa com o
+Gurim Update aberto. A notificação tem "Ver o que muda" (abre o Gurim Update) e "Não avisar mais".
+
+Desligado = existe ~/.config/gurim/update-avisos-desligado (a unidade do systemd nem chega a rodar
+este programa: ConditionPathExists). O Gurim Update tem a chave "Avisar quando houver atualizações".
+
+  gurim-update-avisar [--agora] [--seco]
+    --agora  ignora o "já avisei hoje"      --seco  só mostra no terminal o que avisaria
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "gurim")
+DESLIGADO = os.path.join(CONFIG, "update-avisos-desligado")
+CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "gurim-update")
+ESTADO = os.path.join(CACHE, "aviso.json")
+APP = os.environ.get("GURIM_UPDATE_APP", "/usr/bin/gurim-update")
+LEMBRAR = 24 * 3600          # pendente e já avisado: lembra de novo depois de um dia
+ESPERA_NOTIFICACAO = 1800    # notify-send com botões espera a resposta; desiste depois de 30 min
+ENV_C = {**os.environ, "LC_ALL": "C"}
+
+
+def app_update():
+    """As regras de grupo e risco do próprio Gurim Update (uma fonte só)."""
+    try:
+        l = importlib.machinery.SourceFileLoader("gurim_update_app", APP)
+        m = importlib.util.module_from_spec(importlib.util.spec_from_loader("gurim_update_app", l))
+        l.exec_module(m)
+        return m
+    except (OSError, SyntaxError, ImportError):
+        return None
+
+
+def apt_pendentes(app):
+    if app:
+        sim = app.apt_simular("dist-upgrade")
+        return [(n, nova, app.grupo_do_pacote(n)) for n, _antiga, nova in sim["inst"]]
+    r = subprocess.run(["apt-get", "-s", "-q", "-o", "Debug::NoLocking=1", "dist-upgrade"],
+                       capture_output=True, text=True, env=ENV_C, stdin=subprocess.DEVNULL, timeout=300)
+    return [(m.group(1), m.group(2), "apps")
+            for m in re.finditer(r"^Inst (\S+) (?:\[[^\]]*\] )?\((\S+)", r.stdout, re.M)]
+
+
+def flatpak_pendentes():
+    """Pela libflatpak (só os refs instalados: ~50 MB, 0,5 s); o `flatpak remote-ls --updates`
+    carrega o catálogo inteiro do Flathub (~460 MB) e fica só de reserva."""
+    try:
+        import gi
+        gi.require_version("Flatpak", "1.0")
+        from gi.repository import Flatpak
+        res = []
+        for inst in (Flatpak.Installation.new_system(None), Flatpak.Installation.new_user(None)):
+            try:
+                for r in inst.list_installed_refs_for_update(None):
+                    res.append((r.get_name(), r.get_appdata_version() or r.get_commit()[:8] or "nova", "flatpak"))
+            except Exception:   # sem rede ou remoto fora do ar: fica para a próxima
+                continue
+        return res
+    except (ImportError, ValueError):
+        pass
+    if not shutil.which("flatpak"):
+        return []
+    try:
+        r = subprocess.run(["flatpak", "remote-ls", "--updates", "--columns=application,version"],
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
+    except subprocess.TimeoutExpired:
+        return []
+    res = []
+    for linha in r.stdout.splitlines():
+        p = (linha.split("\t") + [""])[:2]
+        if p[0] and "." in p[0]:
+            res.append((p[0], p[1] or "nova", "flatpak"))
+    return res
+
+
+def app_aberto():
+    """O Gurim Update está aberto (janela)? Então quem mostra as atualizações é ele."""
+    eu = os.getuid()
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != eu:
+                continue
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                args = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+        except OSError:
+            continue
+        nomes = [os.path.basename(a) for a in args[:2]]
+        if "gurim-update" in nomes and not any(a.startswith("--") for a in args[1:]):
+            return True
+    return False
+
+
+def ler_estado():
+    try:
+        with open(ESTADO, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def gravar_estado(estado):
+    os.makedirs(CACHE, exist_ok=True)
+    tmp = ESTADO + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(estado, f)
+    os.replace(tmp, ESTADO)
+
+
+def decidir(itens, estado, agora, forcar=False):
+    """Avisa? (assinatura nova, ou a mesma pendente há mais de um dia)."""
+    assinatura = sorted(f"{n}={v}" for n, v, _g in itens)
+    if not itens:
+        return False, assinatura
+    if forcar:
+        return True, assinatura
+    novos = set(assinatura) - set(estado.get("assinatura", []))
+    return bool(novos) or agora - estado.get("avisado", 0) >= LEMBRAR, assinatura
+
+
+def texto(itens, app):
+    nomes = {g[0]: g[1] for g in getattr(app, "GRUPOS", [])} if app else {}
+    riscos = {g[0]: g[2] for g in getattr(app, "GRUPOS", [])} if app else {}
+    contagem = {}
+    for _n, _v, g in itens:
+        contagem[g] = contagem.get(g, 0) + 1
+    ordem = [g[0] for g in getattr(app, "GRUPOS", [])] if app else []
+    partes = [f"{nomes.get(g, 'Apps Flatpak' if g == 'flatpak' else 'Sistema')} ({n})"
+              for g, n in sorted(contagem.items(), key=lambda x: ordem.index(x[0]) if x[0] in ordem else 99)]
+    altos = [nomes.get(g, g) for g in contagem if riscos.get(g) == "alto"]
+    total = len(itens)
+    titulo = f"{total} atualização disponível" if total == 1 else f"{total} atualizações disponíveis"
+    corpo = ", ".join(partes) + "."
+    if altos:
+        corpo += " Risco alto: " + ", ".join(altos) + " (vêm desmarcados)."
+    corpo += " Nada foi instalado."
+    return titulo, corpo
+
+
+def notificar(titulo, corpo):
+    """Mostra a notificação e trata o botão escolhido."""
+    try:
+        r = subprocess.run(["notify-send", "-a", "Gurim Update", "-i", "gurim-update",
+                            "-h", "string:desktop-entry:gurim-update", "-u", "normal",
+                            "-A", "abrir=Ver o que muda", "-A", "desligar=Não avisar mais", titulo, corpo],
+                           capture_output=True, text=True, timeout=ESPERA_NOTIFICACAO)
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    escolha = r.stdout.strip()
+    if escolha == "abrir":
+        subprocess.Popen(["gurim-update"], start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    elif escolha == "desligar":
+        desligar()
+        subprocess.run(["notify-send", "-a", "Gurim Update", "-i", "gurim-update",
+                        "Avisos de atualização desligados",
+                        "Para ligar de novo: Gurim Update → sino na barra de cima."], capture_output=True)
+
+
+def desligar():
+    os.makedirs(CONFIG, exist_ok=True)
+    open(DESLIGADO, "w").close()
+    subprocess.run(["systemctl", "--user", "stop", "gurim-update-avisar.timer"], capture_output=True)
+
+
+def main(args):
+    if os.path.exists(DESLIGADO):
+        return 0
+    seco, forcar = "--seco" in args, "--agora" in args
+    if not seco and app_aberto():
+        return 0
+    app = app_update()
+    itens = apt_pendentes(app) + flatpak_pendentes()
+    agora = time.time()
+    estado = ler_estado()
+    avisar, assinatura = decidir(itens, estado, agora, forcar)
+    titulo, corpo = texto(itens, app) if itens else ("Nada para atualizar", "")
+    if seco:
+        print(("AVISARIA: " if avisar else "não avisaria: ") + titulo + (" — " + corpo if corpo else ""))
+        return 0
+    novo = {"assinatura": assinatura, "conferido": agora, "avisado": estado.get("avisado", 0)}
+    if avisar:
+        novo["avisado"] = agora
+    gravar_estado(novo)   # antes de notificar: o notify-send pode esperar a resposta por muito tempo
+    if avisar:
+        notificar(titulo, corpo)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

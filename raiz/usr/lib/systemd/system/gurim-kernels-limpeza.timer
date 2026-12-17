@@ -1,0 +1,11 @@
+[Unit]
+Description=Gurim Update: limpeza semanal de kernels antigos (só se ligada no app)
+
+[Timer]
+OnBootSec=20min
+OnCalendar=weekly
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

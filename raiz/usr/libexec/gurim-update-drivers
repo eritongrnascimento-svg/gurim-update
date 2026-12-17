@@ -1,0 +1,280 @@
+#!/usr/bin/python3 -I
+"""Gurim Update — drivers, firmware e kernels (no lugar do mintdrivers).
+
+  gurim-update-drivers plano <lote.json>   sem root: mostra em JSON o que seria feito (simulação do apt)
+  gurim-update-drivers lote  <lote.json>   como root (pkexec): monta o plano de novo, simula e aplica
+
+Operações do lote (o app só diz o QUE quer; os pacotes são escolhidos aqui):
+  {"op": "nvidia",    "para": "nvidia-driver-595-open" | "nenhum"}   troca o driver NVIDIA (ramo/versão)
+  {"op": "driver",    "pacote": "<de ubuntu-drivers list>", "ligar": true|false}   outros dispositivos
+  {"op": "microcode", "ligar": true|false}                           microcode do processador
+  {"op": "kernel",    "versao": "7.0.0-48-generic", "ligar": true|false}   instala/remove um kernel
+
+Proteções: só pacotes que o ubuntu-drivers oferece para este computador; o kernel em uso e o mais
+novo dos outros nunca saem; a simulação do apt é feita antes e, se ela removesse qualquer coisa fora
+do que o lote pediu (ex.: o linux-generic), nada é feito. Cada troca de driver NVIDIA fica no
+histórico (/var/lib/gurim/drivers-historico.json), de onde sai o "Voltar para o anterior".
+Autocontido: não importa nada de fora.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+HISTORICO = "/var/lib/gurim/drivers-historico.json"
+ENV = {**os.environ, "LC_ALL": "C.UTF-8", "DEBIAN_FRONTEND": "noninteractive"}
+RE_NVIDIA = re.compile(r"^nvidia-driver-(\d+)(-server)?(-open)?$")
+RE_KERNEL = re.compile(r"^\d+\.\d+\.\d+-\d+-generic$")
+PREFIXOS_NVIDIA = ("nvidia-", "libnvidia-", "xserver-xorg-video-nvidia-", "linux-modules-nvidia-",
+                   "linux-objects-nvidia-", "linux-signatures-nvidia-")
+MICROCODE = {"GenuineIntel": "intel-microcode", "AuthenticAMD": "amd64-microcode"}
+
+
+class Recusa(Exception):
+    pass
+
+
+def falhar(msg, codigo=2):
+    print("erro: " + msg, file=sys.stderr, flush=True)
+    sys.exit(codigo)
+
+
+def rodar(args, timeout=180):
+    r = subprocess.run(args, capture_output=True, text=True, env={**ENV, "LC_ALL": "C"}, timeout=timeout,
+                       stdin=subprocess.DEVNULL)
+    return r.stdout
+
+
+def instalados():
+    """{nome[:i386]: versão} de tudo que está instalado."""
+    res = {}
+    for linha in rodar(["dpkg-query", "-W", "-f", "${Package}:${Architecture} ${db:Status-Status} ${Version}\n"]
+                       ).splitlines():
+        p = linha.split()
+        if len(p) == 3 and p[1] == "installed":
+            nome, arq = p[0].rsplit(":", 1)
+            res[nome if arq in ("amd64", "all") else p[0]] = p[2]
+    return res
+
+
+def existe(pacote):
+    return bool(rodar(["apt-cache", "show", "--no-all-versions", pacote], 60).strip())
+
+
+_LISTA = None
+
+
+def oferecidos():
+    """{driver: pacote de módulos ou ''} do `ubuntu-drivers list` (o que serve para este computador)."""
+    global _LISTA
+    if _LISTA is None:
+        _LISTA = {}
+        for linha in rodar(["ubuntu-drivers", "list"]).splitlines():
+            m = re.match(r"^(\S+?),?\s*(?:\(kernel modules provided by (\S+)\))?\s*$", linha.strip())
+            if m and re.match(r"^[a-z0-9][a-z0-9.+-]+$", m.group(1)):
+                _LISTA[m.group(1)] = m.group(2) or ""
+    return _LISTA
+
+
+def kernel_rodando():
+    return os.uname().release
+
+
+def chave_kernel(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v))
+
+
+# ------------------------------------------------------------------ plano de cada operação
+def plano_nvidia(op, inst, plano):
+    para = op.get("para", "")
+    atual = next((p for p in sorted(inst) if RE_NVIDIA.match(p)), "")
+    if para == atual:
+        raise Recusa(f"{para} já está instalado")
+    numero_atual = RE_NVIDIA.match(atual).group(1) if atual else ""
+    if atual:   # sai tudo do ramo atual (driver, bibliotecas, módulos de todos os kernels, 32 bits)
+        plano["remover"] += [p for p in inst if p.startswith(PREFIXOS_NVIDIA) and
+                             re.search(rf"-{numero_atual}(-|:|$)", p)]
+        plano["remover"].append(atual)
+    if para == "nenhum":
+        plano["avisos"].append("Sem driver NVIDIA a placa usa o nouveau: sem jogos com aceleração, sem CUDA "
+                               "e sem o desfoque pesado do Plasma.")
+    else:
+        m = RE_NVIDIA.match(para)
+        if not m or para not in oferecidos():
+            raise Recusa(f"{para} não é oferecido para este computador (ubuntu-drivers list)")
+        plano["instalar"].append(para)
+        modulos = oferecidos()[para]
+        if modulos:
+            plano["instalar"].append(modulos)
+        token = modulos[len("linux-modules-nvidia-"):-len("-generic")] if modulos else ""
+        for k in (n[len("linux-image-"):] for n in inst if n.startswith("linux-image-")):
+            if token and RE_KERNEL.match(k) and existe(f"linux-modules-nvidia-{token}-{k}"):
+                plano["instalar"].append(f"linux-modules-nvidia-{token}-{k}")   # para os outros kernels também
+        for p in inst:   # bibliotecas de 32 bits (jogos pelo Steam/Wine) seguem para o ramo novo
+            if p.endswith(":i386") and numero_atual and p.startswith("libnvidia-"):
+                novo = re.sub(rf"-{numero_atual}:i386$", f"-{m.group(1)}:i386", p)
+                if novo != p and existe(novo):
+                    plano["instalar"].append(novo)
+        plano["avisos"].append("Precisa reiniciar para usar o driver novo.")
+    plano["permitido_remover"].append(lambda n: n.startswith(PREFIXOS_NVIDIA) or n == "screen-resolution-extra")
+    plano["historico"].append({"de": atual or "nenhum", "para": para})
+
+
+def plano_driver(op, inst, plano):
+    p = op.get("pacote", "")
+    if p not in oferecidos() or RE_NVIDIA.match(p):
+        raise Recusa(f"{p} não é oferecido para este computador (ou é NVIDIA: use a troca de driver)")
+    if op.get("ligar"):
+        plano["instalar"] += [p] + ([oferecidos()[p]] if oferecidos()[p] else [])
+    elif p in inst:
+        plano["remover"].append(p)
+        plano["permitido_remover"].append(lambda n, p=p: n == p)
+
+
+def plano_microcode(op, inst, plano):
+    fab = ""
+    with open("/proc/cpuinfo", encoding="utf-8") as f:
+        m = re.search(r"^vendor_id\s*:\s*(\S+)", f.read(), re.M)
+        fab = m.group(1) if m else ""
+    p = MICROCODE.get(fab)
+    if not p:
+        raise Recusa("processador sem pacote de microcode conhecido")
+    if op.get("ligar"):
+        plano["instalar"].append(p)
+    else:
+        plano["remover"].append(p)
+        plano["permitido_remover"].append(lambda n: n.endswith("-microcode") or n == "iucode-tool")
+    plano["avisos"].append("O microcode novo vale depois de reiniciar.")
+
+
+def plano_kernel(op, inst, plano):
+    v = op.get("versao", "")
+    if not RE_KERNEL.match(v):
+        raise Recusa(f"versão de kernel inválida: {v}")
+    base = v[:-len("-generic")]
+    if op.get("ligar"):
+        if not existe(f"linux-image-{v}"):
+            raise Recusa(f"o kernel {v} não está nos repositórios")
+        plano["instalar"] += [f"linux-image-{v}", f"linux-modules-{v}"]
+        for extra in (f"linux-modules-extra-{v}",) + ((f"linux-headers-{v}",) if "linux-headers-generic" in inst else ()):
+            if existe(extra):
+                plano["instalar"].append(extra)
+        drv = next((p for p in inst if RE_NVIDIA.match(p)), "")
+        mod = oferecidos().get(drv, "") if drv else ""
+        if mod:
+            token = mod[len("linux-modules-nvidia-"):-len("-generic")]
+            if existe(f"linux-modules-nvidia-{token}-{v}"):
+                plano["instalar"].append(f"linux-modules-nvidia-{token}-{v}")
+            else:
+                plano["avisos"].append(f"Não há módulo NVIDIA pronto para o {v}: nele a placa fica sem o driver.")
+        plano["avisos"].append("O kernel novo entra no menu do GRUB; o mais novo é o padrão.")
+        return
+    rodando = kernel_rodando()
+    kernels = sorted((n[len("linux-image-"):] for n in inst
+                      if n.startswith("linux-image-") and RE_KERNEL.match(n[len("linux-image-"):])),
+                     key=chave_kernel, reverse=True)
+    if v == rodando:
+        raise Recusa("o kernel em uso não pode ser removido")
+    outros = [k for k in kernels if k != rodando]
+    if outros and v == outros[0]:
+        raise Recusa(f"{v} é o kernel de reserva (o mais novo depois do atual): fica")
+    if v not in kernels:
+        raise Recusa(f"o kernel {v} não está instalado")
+    alvo = [n for n in inst if n.startswith("linux-") and (n.endswith("-" + v) or n == f"linux-headers-{base}")]
+    plano["remover"] += alvo
+    plano["permitido_remover"].append(lambda n, v=v, base=base: n.startswith("linux-") and
+                                      (n.endswith("-" + v) or n.endswith("-" + base)))
+
+
+OPS = {"nvidia": plano_nvidia, "driver": plano_driver, "microcode": plano_microcode, "kernel": plano_kernel}
+
+
+def simular(instalar, remover):
+    args = ["apt-get", "-s", "-q", "-o", "Debug::NoLocking=1", "install", *instalar, *(p + "-" for p in remover)]
+    r = subprocess.run(args, capture_output=True, text=True, env={**ENV, "LC_ALL": "C"}, stdin=subprocess.DEVNULL)
+    inst = [m.group(1) for m in re.finditer(r"^Inst (\S+)", r.stdout, re.M)]
+    remv = [m.group(1) for m in re.finditer(r"^Remv (\S+)", r.stdout, re.M)]
+    erro = "" if r.returncode == 0 else (r.stderr.strip().splitlines() or ["falha na simulação"])[-1]
+    return {"inst": inst, "remv": remv, "erro": erro}
+
+
+def montar(lote):
+    if not isinstance(lote, list) or not lote or len(lote) > 10:
+        raise Recusa("lote inválido")
+    inst = instalados()
+    plano = {"instalar": [], "remover": [], "avisos": [], "historico": [], "permitido_remover": []}
+    for op in lote:
+        if not isinstance(op, dict) or op.get("op") not in OPS:
+            raise Recusa(f"operação desconhecida: {op!r:.60}")
+        OPS[op["op"]](op, inst, plano)
+    plano["instalar"] = list(dict.fromkeys(plano["instalar"]))
+    plano["remover"] = [p for p in dict.fromkeys(plano["remover"]) if p not in plano["instalar"]]
+    if not plano["instalar"] and not plano["remover"]:
+        raise Recusa("nada a fazer")
+    sim = simular(plano["instalar"], plano["remover"])
+    if sim["erro"]:
+        raise Recusa("o apt não resolveu: " + sim["erro"])
+    fora = [n for n in sim["remv"] if not any(f(n.split(":")[0]) for f in plano["permitido_remover"])]
+    if fora:
+        raise Recusa("a simulação removeria também: " + ", ".join(fora) + ". Nada foi feito.")
+    plano["simulacao"] = sim
+    return plano
+
+
+def publico(plano):
+    return {k: v for k, v in plano.items() if k != "permitido_remover"}
+
+
+def aplicar(plano):
+    args = ["apt-get", "install", "-y", "-q", "-o", "Dpkg::Options::=--force-confdef",
+            "-o", "Dpkg::Options::=--force-confold", *plano["instalar"], *(p + "-" for p in plano["remover"])]
+    print("$ " + " ".join(args), flush=True)
+    r = subprocess.run(args, stdin=subprocess.DEVNULL, env=ENV)
+    if r.returncode:
+        print(f"erro: o apt terminou com erro ({r.returncode})", flush=True)
+        return r.returncode
+    if plano["historico"]:
+        os.makedirs(os.path.dirname(HISTORICO), mode=0o755, exist_ok=True)
+        try:
+            with open(HISTORICO, encoding="utf-8") as f:
+                h = json.load(f)
+        except (OSError, ValueError):
+            h = []
+        h = (h if isinstance(h, list) else []) + [dict(e, quando=time.strftime("%Y-%m-%d %H:%M"))
+                                                  for e in plano["historico"]]
+        with open(HISTORICO + ".novo", "w", encoding="utf-8") as f:
+            json.dump(h[-20:], f, indent=1)
+        os.replace(HISTORICO + ".novo", HISTORICO)
+    for a in plano["avisos"]:
+        print("aviso: " + a, flush=True)
+    print("pronto", flush=True)
+    return 0
+
+
+def main(args):
+    if len(args) != 2 or args[0] not in ("plano", "lote"):
+        falhar("uso: gurim-update-drivers plano|lote <lote.json>")
+    if args[0] == "lote" and os.geteuid() != 0:
+        falhar("precisa rodar como root (pkexec)")
+    try:
+        with open(args[1], encoding="utf-8") as f:
+            lote = json.load(f)
+    except (OSError, ValueError) as e:
+        falhar(f"lote ilegível: {e}")
+    try:
+        plano = montar(lote)
+    except Recusa as e:
+        if args[0] == "plano":
+            print(json.dumps({"recusa": str(e)}, ensure_ascii=False))
+            return 0
+        falhar(str(e))
+    if args[0] == "plano":
+        print(json.dumps(publico(plano), ensure_ascii=False))
+        return 0
+    return aplicar(plano)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

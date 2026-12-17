@@ -3,27 +3,157 @@
 #   gurim-update-instalar --apt pacote...   atualiza só esses pacotes do sistema (já instalados),
 #                                           sem nunca remover nada e mantendo as configurações locais
 #   gurim-update-instalar arquivo.deb...    instala .deb já baixados e conferidos pelo gurim-update;
-#                                           só aceita pacotes da lista de apps do Gurim
-set -euo pipefail
+#                                           só aceita pacotes da lista de apps do Gurim, idênticos
+#                                           (SHA-256) ao publicado no APT assinado, e sem remover nada
+#   gurim-update-instalar --limpar --apt ...  /  --limpar arquivo.deb...   igual, e no fim roda a limpeza
+#                                           segura (gurim-update-limpeza depois-de-atualizar)
+#   gurim-update-instalar --reparar TIPO [pacote...]   conserta o que travou uma atualização:
+#       pendentes      termina pacotes que ficaram pela metade (dpkg --configure -a) e dependências
+#                      quebradas (apt-get install -f, sem remover nada)
+#       cache          apaga downloads corrompidos e baixa as listas de pacotes de novo
+#       reinstalar     reinstala os pacotes dados (arquivos ou scripts danificados)
+#       sobrescrever   instala os pacotes dados deixando um substituir arquivo de outro (conflito de
+#                      arquivos entre pacotes; só quando o usuário escolhe)
+#
+# O andamento do APT vai pelo descritor 3 (APT::Status-Fd=3), ligado à mesma saída: com Status-Fd=1 o
+# APT fecha a saída padrão para o dpkg, e os scripts dos pacotes falhavam ao escrever ("echo: I/O
+# error", "sed: couldn't close stdout") — foi assim que o bamfdaemon ficou pela metade.
+# Linhas "gurim-reparo: ..." contam ao app o que foi consertado sozinho.
+set -uo pipefail
 LISTA=/usr/share/gurim/update/apps.json
 # Versão portátil (AppImage/executável): a lista vem junto, em ../share a partir deste arquivo
 [[ $(dirname "$(readlink -f "$0")") == /usr/libexec ]] || LISTA=$(dirname "$(readlink -f "$0")")/../share/gurim/update/apps.json
 CACHE=/var/cache/gurim-update
 (( $# )) || { echo "nenhum pacote informado" >&2; exit 2; }
 export DEBIAN_FRONTEND=noninteractive
+exec 3>&1
+# Espera até 2 minutos por outro instalador (Discover, apt no terminal) em vez de falhar na hora.
+TRAVA=(-o DPkg::Lock::Timeout=120)
+CONF=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+STATUS=(-o APT::Status-Fd=3 -o Dpkg::Use-Pty=0)
+
+reparo() { echo "gurim-reparo: $*"; }
+
+nomes_validos() {
+    local p
+    for p in "$@"; do
+        [[ $p =~ ^[a-z0-9][a-z0-9+.-]*(:[a-z0-9]+)?$ ]] || { echo "nome de pacote inválido: $p" >&2; exit 2; }
+    done
+}
+
+# Pacotes que ficaram pela metade (desempacotados, meio configurados, gatilhos pendentes).
+pendentes_dpkg() { dpkg --audit 2>/dev/null | grep -q .; }
+
+terminar_pendentes() {
+    reparo "terminando a configuração de pacotes que ficaram pela metade (dpkg --configure -a)"
+    dpkg --force-confdef --force-confold --configure -a </dev/null || return 1
+    reparo "conferindo dependências quebradas (sem remover nada)"
+    apt-get install -f -y -q --no-remove "${TRAVA[@]}" "${CONF[@]}" "${STATUS[@]}" </dev/null
+}
+
+if [[ $1 == --reparar ]]; then
+    tipo=${2:-}
+    shift 2 || true
+    case $tipo in
+        pendentes)
+            terminar_pendentes ;;
+        cache)
+            reparo "apagando downloads incompletos ou corrompidos"
+            apt-get clean
+            rm -rf /var/lib/apt/lists/partial/*
+            reparo "baixando as listas de pacotes de novo"
+            apt-get update -q "${TRAVA[@]}" </dev/null ;;
+        reinstalar|sobrescrever)
+            (( $# )) || { echo "nenhum pacote informado" >&2; exit 2; }
+            nomes_validos "$@"
+            extra=(--reinstall)
+            if [[ $tipo == sobrescrever ]]; then
+                extra=(-o Dpkg::Options::=--force-overwrite)
+                reparo "instalando $* deixando substituir arquivos de outro pacote"
+            else
+                reparo "reinstalando $*"
+            fi
+            pendentes_dpkg && { dpkg --force-confdef --force-confold --configure -a </dev/null || true; }
+            apt-get install -y -q --no-remove "${extra[@]}" "${TRAVA[@]}" "${CONF[@]}" "${STATUS[@]}" "$@" </dev/null ;;
+        *)
+            echo "reparo desconhecido: $tipo" >&2; exit 2 ;;
+    esac
+    exit
+fi
+
+LIMPEZA=/usr/libexec/gurim-update-limpeza
+[[ $(dirname "$(readlink -f "$0")") == /usr/libexec ]] || LIMPEZA=$(dirname "$(readlink -f "$0")")/gurim-update-limpeza
+# Limpeza depois de atualizar (padrão ligado no app): dependências sem uso, restos, downloads, lixo.
+# Nunca derruba a atualização: se a limpeza falhar, só avisa.
+limpar_depois() {
+    [[ ${LIMPAR_DEPOIS:-0} == 1 && -x $LIMPEZA ]] || return 0
+    reparo "limpando o sistema depois da atualização"
+    "$LIMPEZA" depois-de-atualizar || reparo "a limpeza não terminou; a atualização está instalada"
+    return 0
+}
+
+if [[ $1 == --limpar ]]; then
+    LIMPAR_DEPOIS=1
+    shift
+    (( $# )) || { echo "nenhum pacote informado" >&2; exit 2; }
+fi
 
 if [[ $1 == --apt ]]; then
     shift
     (( $# )) || { echo "nenhum pacote informado" >&2; exit 2; }
-    for p in "$@"; do
-        [[ $p =~ ^[a-z0-9][a-z0-9+.-]*$ ]] || { echo "nome de pacote inválido: $p" >&2; exit 2; }
-    done
-    exec apt-get install -y -q --only-upgrade --no-remove \
-        -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
-        -o APT::Status-Fd=1 -o Dpkg::Use-Pty=0 "$@" </dev/null
+    nomes_validos "$@"
+    instalar() {
+        # A primeira versão dos dois aplicativos veio na ISO como arquivos avulsos.
+        # Só esses dois podem entrar sem --only-upgrade e apenas onde já existem.
+        local p avulsos=() normais=()
+        for p in "$@"; do
+            if [[ ( $p == gurim-teclado || $p == gurim-jogos ) && -x /usr/bin/$p ]] &&
+               [[ $(dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null) != installed ]]; then
+                avulsos+=("$p")
+            else
+                normais+=("$p")
+            fi
+        done
+        if ((${#avulsos[@]})); then
+            apt-get install -y -q --no-remove "${TRAVA[@]}" "${CONF[@]}" "${STATUS[@]}" "${avulsos[@]}" </dev/null || return 1
+        fi
+        if ((${#normais[@]})); then
+            apt-get install -y -q --only-upgrade --no-remove "${TRAVA[@]}" "${CONF[@]}" "${STATUS[@]}" "${normais[@]}" </dev/null
+        fi
+    }
+    # Uma atualização anterior que ficou pela metade trava todas as outras: termina ela antes.
+    if pendentes_dpkg; then
+        reparo "uma atualização anterior ficou pela metade; terminando antes de continuar"
+        terminar_pendentes || true
+    fi
+    instalar "$@" && { limpar_depois; exit 0; }
+    # Falhou: um conserto automático e uma nova tentativa. O que sobrar vai para a janela de reparo.
+    reparo "a atualização falhou; tentando consertar sozinho e instalar de novo"
+    terminar_pendentes || true
+    instalar "$@" && { reparo "consertado: a segunda tentativa deu certo"; limpar_depois; exit 0; }
+    exit 1
 fi
 
+set -e
 install -d -m 700 "$CACHE"
+
+# Origem do .deb: só vale o arquivo idêntico (mesmo pacote, versão e SHA-256) ao publicado no
+# repositório APT do Gurim. O índice desse repositório já foi conferido pelo apt contra a assinatura
+# (InRelease + chaveiro fixo da ISO); assim um .deb trocado na release do GitHub, ou forjado por outro
+# programa do usuário com o nome de um app permitido, é recusado aqui, do lado root.
+INDICES=(/var/lib/apt/lists/*gurim-apt_dists_*_Packages*)
+no_indice_assinado() {   # pacote versão sha256
+    local f ler=cat
+    [[ -x /usr/lib/apt/apt-helper ]] && ler="/usr/lib/apt/apt-helper cat-file"
+    for f in "${INDICES[@]}"; do
+        [[ -f $f ]] || continue
+        $ler "$f" 2>/dev/null | awk -v p="$1" -v v="$2" -v s="$3" '
+            /^Package: /{pk=$2} /^Version: /{vs=$2} /^SHA256: /{sh=$2}
+            /^$/{ if (pk==p && vs==v && sh==s) achou=1; pk=vs=sh="" }
+            END{ if (pk==p && vs==v && sh==s) achou=1; exit !achou }' && return 0
+    done
+    return 1
+}
 permitidos=$(python3 -c 'import json,sys; print("\n".join(a["pacote"] for a in json.load(open(sys.argv[1])) if a.get("repo")))' "$LISTA")
 copias=()
 for deb in "$@"; do
@@ -32,7 +162,21 @@ for deb in "$@"; do
     install -m 644 "$deb" "$destino"   # cópia própria: o original pode mudar depois
     pacote=$(dpkg-deb -f "$destino" Package)
     grep -qxF "$pacote" <<<"$permitidos" || { echo "pacote não permitido: $pacote" >&2; exit 3; }
+    versao=$(dpkg-deb -f "$destino" Version)
+    soma=$(sha256sum "$destino" | cut -d" " -f1)
+    if ! no_indice_assinado "$pacote" "$versao" "$soma"; then
+        # a lista local pode estar velha: baixa de novo (o apt confere a assinatura) e tenta mais uma vez
+        apt-get update -q "${TRAVA[@]}" </dev/null >/dev/null 2>&1 || true
+        INDICES=(/var/lib/apt/lists/*gurim-apt_dists_*_Packages*)
+        no_indice_assinado "$pacote" "$versao" "$soma" || {
+            rm -f "$destino"
+            echo "recusado: $pacote $versao não é o mesmo arquivo publicado no repositório assinado do Gurim" >&2
+            exit 4
+        }
+    fi
     copias+=("$destino")
 done
-apt-get install -y -q --no-install-recommends "${copias[@]}" </dev/null
+pendentes_dpkg && { terminar_pendentes || true; }
+apt-get install -y -q --no-install-recommends --no-remove "${TRAVA[@]}" "${copias[@]}" </dev/null
 rm -f "${copias[@]}"
+limpar_depois

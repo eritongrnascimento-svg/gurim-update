@@ -1,0 +1,12 @@
+[Unit]
+Description=Gurim Update: confere novidades do repositório (o aviso aparece no máximo a cada 2 horas)
+ConditionPathExists=!%h/.config/gurim/update-novidades-desligado
+
+[Timer]
+OnStartupSec=15min
+OnUnitActiveSec=30min
+RandomizedDelaySec=3min
+AccuracySec=2min
+
+[Install]
+WantedBy=timers.target

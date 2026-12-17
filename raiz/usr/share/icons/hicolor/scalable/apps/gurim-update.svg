@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- Gurim Update: base dos ícones do Gurim (cobalto → marinho), setas de vidro de atualizar em volta
+       do disco amarelo do gaturamo com a seta de baixar, e o selo verde de sistema em dia -->
+  <defs>
+    <linearGradient id="f" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1F3F8F"/><stop offset="1" stop-color="#0A1430"/>
+    </linearGradient>
+    <radialGradient id="p" cx="0.4" cy="0.3" r="0.9">
+      <stop offset="0" stop-color="#FFD54A"/><stop offset="1" stop-color="#F6B800"/>
+    </radialGradient>
+    <linearGradient id="vidro" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#C9D2E6"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="url(#f)"/>
+  <rect x="12.5" y="12.5" width="231" height="231" rx="55.5" fill="none" stroke="#ffffff" stroke-opacity="0.14"/>
+  <circle cx="128" cy="128" r="96" fill="#ffffff" fill-opacity="0.06"/>
+  <path d="M168.0 58.7 A80 80 0 1 1 62.5 82.1" fill="none" stroke="url(#vidro)" stroke-width="14" stroke-linecap="round"/>
+  <path d="M47.4 74.0 L74.7 64.7 L75.2 93.5 Z" fill="#F2F4F8" stroke="#F2F4F8" stroke-width="5" stroke-linejoin="round"/>
+  <circle cx="128" cy="128" r="46" fill="url(#p)"/>
+  <circle cx="128" cy="128" r="45.5" fill="none" stroke="#ffffff" stroke-opacity="0.35"/>
+  <g fill="none" stroke="#0A1430" stroke-width="10.0" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M128 104.0 V138.0"/>
+    <path d="M112.0 124.0 L128 140.0 L144.0 124.0"/>
+    <path d="M108.0 154.0 H148.0"/>
+  </g>
+  <circle cx="190" cy="190" r="30" fill="#22B573" stroke="#0A1430" stroke-width="6"/>
+  <path d="M176 190 L186 200 L204 180" fill="none" stroke="#ffffff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

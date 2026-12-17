@@ -1,0 +1,10 @@
+[Unit]
+Description=Gurim Update: novidades do repositório do Gurim (o Gurim voando com o balão)
+ConditionPathExists=!%h/.config/gurim/update-novidades-desligado
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/gurim-update-novidades
+Nice=19
+IOSchedulingClass=idle

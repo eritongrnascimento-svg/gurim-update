@@ -1,3 +1,53 @@
+## Gurim Update 1.4.2
+
+- **Segurança: só instala o que veio do repositório assinado**. Ao atualizar um app do Gurim, o ajudante de
+  administrador confere nome, versão e SHA-256 do .deb com o índice assinado do repositório APT. Um arquivo
+  diferente é recusado.
+- **Segurança: nada é removido sem você ver**. A instalação de um .deb baixado não remove outros pacotes do
+  sistema (`--no-remove`).
+- **Segurança: a senha é pedida em toda ação** de administrador; ela não fica mais lembrada por alguns minutos.
+- **Chave do repositório**: o pacote passa a depender do `gurim-archive-keyring`, que mantém a chave do
+  repositório do Gurim atualizada.
+- **Instalar pelo terminal**: `gurim-update --instalar NOME...` e `--instalar-tudo` instalam itens da lista sem
+  abrir a janela, com a mesma senha e as mesmas travas (a Ilha usa).
+
+## Gurim Update 1.4.1
+
+- **EXT4: voltar e limpar**. “Voltar para a versão anterior” e “Apagar as cópias antigas do sistema” agora valem
+  também no EXT4. Voltar usa a mesma troca no próximo boot. Limpar apaga as cópias `/.gurim-anterior-*` e cancela
+  uma troca preparada que ainda não aconteceu.
+- **EXT4 em UEFI**: o preparo não mexe mais na partição EFI. O GRUB definitivo é instalado no primeiro boot do
+  sistema novo, já com os caminhos certos.
+- **EXT4: kernel novo antes de reiniciar** não cancela mais a troca. Ela fica em qualquer initramfs gerado depois.
+- **EXT4: Flatpak, Docker, Podman e VMs** não são mais copiados. As pastas mudam de lugar na troca, sem gastar o
+  dobro do espaço.
+
+## Gurim Update 1.4.0
+
+- **EXT4**. Em instalações com /boot na raiz EXT4, prepare uma versão nova pelo servidor ou por uma ISO local. O Update confere o espaço e a inicialização antes de agendar a troca. Salve o trabalho e reinicie. O computador reinicia de novo automaticamente para carregar o novo sistema. Mantenha uma cópia externa dos dados importantes.
+- **Métodos existentes**. Btrfs continua com a opção de desfazer. O pendrive continua disponível para Btrfs, EXT4 e XFS.
+- **Sobre**. Consulte a versão e o código-fonte do aplicativo.
+- **Aplicativos da ISO**. O Update oferece a primeira atualização APT do Gurim Teclado e do Gurim Jogos para quem já tem os aplicativos. Os dois recebem ícones próprios e a aba Sobre.
+- **Luz do teclado**. O instalador corrige a permissão de execução do serviço original em instalações afetadas. A preferência de iluminação é preservada.
+
+## Gurim Update 1.3.4
+
+- **Versão do sistema**: programas que você instalou por arquivo `.deb` (RustDesk, Iriun, plugins do OBS...)
+  voltam depois da atualização. Antes da troca, o Gurim Update refaz o `.deb` de cada um a partir do sistema
+  antigo e reinstala por ele quando o pacote não está em repositório nenhum.
+- **Reinstalar o que faltou**: para quem já atualizou antes desta versão, o `.deb` é refeito da cópia do
+  sistema anterior guardada (`@antes-*`).
+
+## Gurim Update 1.3.3
+
+- **Fontes**: repositórios de fora que usam “/ubuntu” no endereço (ex.: Insync, `apt.insync.io/ubuntu`) não aparecem
+  mais como espelho do Ubuntu. Eles voltam para **Outros repositórios**, com a chave de ligar/desligar e a lixeira.
+- **Fontes**: aviso quando um repositório foi feito para outra versão do Ubuntu (ex.: `xenial`, de 2016) e botão
+  **Usar resolute**, que confere se o repositório tem a versão do sistema antes de trocar.
+- **Segurança**: “Buscar chaves que faltam” guarda cada chave em `/etc/apt/keyrings` e a liga só ao repositório
+  que pediu por ela (antes ia para as chaves globais e valia para todos). A chave baixada precisa ser a que o
+  repositório pede, e o Gurim Update só aceita chaves em pastas do sistema.
+
 ## Gurim Update 1.0.1
 
 - O aviso "programas que ainda não voltaram" reconhece o mesmo app reinstalado como Flatpak pela loja

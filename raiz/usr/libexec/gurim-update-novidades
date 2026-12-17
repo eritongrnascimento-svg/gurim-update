@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""Gurim Update — novidades do repositório do Gurim (gurim-apt).
+
+Roda pelo gurim-update-novidades.timer (sessão do usuário). Lê o índice de pacotes do gurim-apt pela
+internet (ou, sem rede, as listas do apt) e compara com o que já foi visto. App novo ou versão nova de
+um app do Gurim: o Gurim (o gaturamo) entra voando no canto da tela com um balão contando a novidade.
+O clique no balão abre a Gurim Store. Aparece no máximo uma vez a cada 2 horas; o usuário desliga no
+sino do Gurim Update (arquivo ~/.config/gurim/update-novidades-desligado).
+
+Uso: gurim-update-novidades            confere e, se houver novidade, mostra
+     gurim-update-novidades --demonstracao   mostra um aviso de exemplo (sem mexer no estado)
+     gurim-update-novidades --quadro ARQ.png [--tempo S]   desenha um quadro fora da tela (testes)
+"""
+import gzip
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+
+REPO = "https://eritongrnascimento-svg.github.io/gurim-apt"
+INDICE = REPO + "/dists/stable/main/binary-amd64/Packages.gz"
+LISTAS = "/var/lib/apt/lists"
+CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "gurim")
+DESLIGADO = os.path.join(CONFIG, "update-novidades-desligado")
+ESTADO = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
+                      "gurim-update", "novidades.json")
+INTERVALO = 2 * 3600          # uma vez a cada 2 horas, no máximo
+LOGO = "/usr/share/gurim/logos/scalable.svg"
+MOSTRAR_POR = 9.0             # segundos parado com o balão antes de sair voando
+
+
+# ---------------------------------------------------------------- índice do repositório
+def ler_paragrafos(texto):
+    pacotes = {}
+    for bloco in texto.split("\n\n"):
+        campos = {}
+        chave = None
+        for linha in bloco.splitlines():
+            if linha.startswith((" ", "\t")) and chave:
+                continue
+            if ":" in linha:
+                chave, valor = linha.split(":", 1)
+                campos[chave.strip()] = valor.strip()
+        nome, versao = campos.get("Package"), campos.get("Version")
+        if not nome or not versao:
+            continue
+        atual = pacotes.get(nome)
+        if atual is None or comparar(versao, atual["versao"]) > 0:
+            pacotes[nome] = {"versao": versao, "resumo": campos.get("Description", "")}
+    return pacotes
+
+
+def comparar(a, b):
+    try:
+        import apt_pkg
+        apt_pkg.init_system()
+        return apt_pkg.version_compare(a, b)
+    except Exception:
+        r = subprocess.run(["dpkg", "--compare-versions", a, "gt", b])
+        return 1 if r.returncode == 0 else (0 if a == b else -1)
+
+
+def indice():
+    """Os pacotes do gurim-apt: {nome: {versao, resumo}}. Pela internet; sem ela, as listas do apt."""
+    try:
+        pedido = urllib.request.Request(INDICE, headers={"User-Agent": "GurimUpdate-novidades"})
+        with urllib.request.urlopen(pedido, timeout=20) as r:
+            return ler_paragrafos(gzip.decompress(r.read()).decode("utf-8", "replace"))
+    except Exception:
+        pass
+    texto = ""
+    try:
+        for nome in os.listdir(LISTAS):
+            if "gurim-apt" in nome and nome.endswith("_Packages"):
+                with open(os.path.join(LISTAS, nome), encoding="utf-8", errors="replace") as f:
+                    texto += f.read() + "\n\n"
+    except OSError:
+        pass
+    return ler_paragrafos(texto) if texto else None
+
+
+def do_gurim(nome):
+    """O que é app do Gurim: os gurim-* (fora as partes de imagem do Recovery) e a loja."""
+    return (nome.startswith("gurim-") and not re.match(r"gurim-recovery-imagem", nome)) or nome == "lume-store"
+
+
+def nome_bonito(nome):
+    if nome == "lume-store":
+        return "Gurim Store"
+    return " ".join(p.capitalize() for p in nome.split("-")).replace("Gpu", "GPU").replace("Pdf", "PDF")
+
+
+# ---------------------------------------------------------------- estado
+def ler_estado():
+    try:
+        with open(ESTADO, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def gravar_estado(estado):
+    os.makedirs(os.path.dirname(ESTADO), exist_ok=True)
+    tmp = ESTADO + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(estado, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, ESTADO)
+
+
+def conferir(pacotes, estado, agora):
+    """Junta as novidades ao estado. Devolve o estado novo (o primeiro uso só memoriza, sem avisar)."""
+    if estado is None:
+        return {"conhecidos": {n: p["versao"] for n, p in pacotes.items() if do_gurim(n)},
+                "pendentes": [], "ultimo_aviso": 0}
+    conhecidos = estado.setdefault("conhecidos", {})
+    pendentes = {p["nome"]: p for p in estado.setdefault("pendentes", [])}
+    for nome, p in sorted(pacotes.items()):
+        if not do_gurim(nome):
+            continue
+        visto = conhecidos.get(nome)
+        if visto is None:
+            pendentes[nome] = {"nome": nome, "versao": p["versao"], "tipo": "novo"}
+        elif comparar(p["versao"], visto) > 0:
+            pendentes[nome] = {"nome": nome, "versao": p["versao"],
+                               "tipo": pendentes.get(nome, {}).get("tipo", "atualizado")}
+        conhecidos[nome] = p["versao"]
+    estado["pendentes"] = list(pendentes.values())
+    return estado
+
+
+def mensagem(pendentes):
+    novos = [p for p in pendentes if p["tipo"] == "novo"]
+    atualizados = [p for p in pendentes if p["tipo"] != "novo"]
+    partes = []
+    if len(novos) == 1:
+        partes.append(f"App novo no repositório: {nome_bonito(novos[0]['nome'])}!")
+    elif novos:
+        partes.append(f"{len(novos)} apps novos no repositório: "
+                      + ", ".join(nome_bonito(p["nome"]) for p in novos[:3]) + ("…" if len(novos) > 3 else ""))
+    if len(atualizados) == 1:
+        a = atualizados[0]
+        partes.append(f"{nome_bonito(a['nome'])} {a['versao']} chegou.")
+    elif atualizados:
+        partes.append(f"{len(atualizados)} apps do Gurim foram atualizados: "
+                      + ", ".join(nome_bonito(p["nome"]) for p in atualizados[:3])
+                      + ("…" if len(atualizados) > 3 else ""))
+    return " ".join(partes)
+
+
+# ---------------------------------------------------------------- o Gurim voando
+def mostrar(texto, quadro=None, tempo_quadro=3.0):
+    import math
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    gi.require_version("GdkPixbuf", "2.0")
+    gi.require_version("PangoCairo", "1.0")
+    from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango, PangoCairo
+    import cairo
+
+    L, A = 430, 200                 # a janela: o balão em cima, o Gurim embaixo à direita
+    TAM = 104
+    # O gaturamo do logo, sem o quadrado de fundo e em três camadas (atrás da asa, a asa, na frente),
+    # para a asa bater sobre o corpo.
+    try:
+        with open(LOGO, encoding="utf-8") as f:
+            svg = f.read()
+    except OSError:
+        svg = ""
+    cab = svg[:svg.find("<rect")] if "<rect" in svg else ""
+    grupo = re.search(r"(<g [^>]*>)(.*?)(</g>)", svg, re.S)
+    pecas = re.findall(r"\s*<(?:path|circle)[^>]*/>", grupo.group(2)) if grupo else []
+    asa_i = next((i for i, p in enumerate(pecas) if "url(#wing)" in p), -1)
+
+    def camada(partes):
+        if not cab or not grupo or not partes:
+            return None
+        carregador = GdkPixbuf.PixbufLoader()
+        carregador.set_size(TAM, TAM)
+        carregador.write((cab + grupo.group(1) + "".join(partes) + grupo.group(3) + "</svg>").encode())
+        carregador.close()
+        return carregador.get_pixbuf()
+    try:
+        atras, asa, frente = camada(pecas[:asa_i]), camada(pecas[asa_i:asa_i + 1]), camada(pecas[asa_i + 1:])
+    except GLib.Error:
+        atras = asa = frente = None
+    if asa is None:                   # sem o logo: o ícone inteiro, sem bater de asa
+        atras, asa, frente = None, None, Gtk.IconTheme.get_default().load_icon("gurim", TAM, 0)
+    # A raiz da asa (onde ela encosta nas costas), em pixels da camada: x 242, y 300 no logo de 512.
+    raiz_x, raiz_y = 242 * TAM / 512, 300 * TAM / 512
+
+    def desenhar(cr, t):
+        """t: segundos desde o início. Entra voando (0–1,2 s), paira com o balão, sai voando."""
+        cr.set_operator(cairo.OPERATOR_CLEAR)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        fim = MOSTRAR_POR + 1.2
+        if t < 1.2:                       # entra pela direita, descendo em arco
+            p = 1 - (1 - t / 1.2) ** 3
+            x = L + 20 - p * (TAM + 40)
+            y = 40 + 50 * p - 30 * math.sin(p * math.pi)
+        elif t < fim:                     # paira, subindo e descendo devagar
+            x = L - TAM - 20
+            y = 90 + 5 * math.sin((t - 1.2) * 2.4)
+        else:                             # sai para cima e para a direita
+            p = min(1, (t - fim) / 1.0) ** 2
+            x = L - TAM - 20 + p * (TAM + 60)
+            y = 90 - p * 160
+        # O bater de asas: rápido voando, devagar pairando. A asa gira na raiz e encolhe no meio da batida.
+        voando = t < 1.2 or t > fim
+        fase = math.sin(t * (22 if voando else 9))
+        cr.save()
+        cr.translate(x + TAM / 2, y + TAM / 2)
+        cr.rotate(-0.10 * math.sin(t * 2.6) + (0.18 if t > fim else 0))
+        cr.scale(-1, 1)                   # virado para a esquerda: olha para o balão
+        cr.translate(-TAM / 2, -TAM / 2 + 3 * fase)
+        for i, camada_px in enumerate((atras, asa, frente)):
+            if camada_px is None:
+                continue
+            cr.save()
+            if i == 1:
+                cr.translate(raiz_x, raiz_y)
+                cr.rotate(-0.55 * fase)   # sobe e desce em volta da raiz
+                cr.scale(1, 0.55 + 0.45 * abs(fase))
+                cr.translate(-raiz_x, -raiz_y)
+            Gdk.cairo_set_source_pixbuf(cr, camada_px, 0, 0)
+            cr.paint()
+            cr.restore()
+        cr.restore()
+        # o balão, depois que a ave chega
+        a = 0 if t < 1.0 else min(1, (t - 1.0) / 0.35)
+        if t > fim:
+            a = max(0, 1 - (t - fim) / 0.4)
+        if a <= 0:
+            return
+        bx, by, bl, ba, r = 10, 12, L - TAM - 40, 118, 16
+        cr.new_sub_path()
+        cr.arc(bx + bl - r, by + r, r, -math.pi / 2, 0)
+        cr.arc(bx + bl - r, by + ba - r, r, 0, math.pi / 2)
+        cr.line_to(bx + bl - 30, by + ba)
+        cr.line_to(bx + bl + 18, by + ba + 34)          # o bico do balão, apontando para a ave
+        cr.line_to(bx + bl - 60, by + ba)
+        cr.arc(bx + r, by + ba - r, r, math.pi / 2, math.pi)
+        cr.arc(bx + r, by + r, r, math.pi, 3 * math.pi / 2)
+        cr.close_path()
+        cr.set_source_rgba(0.07, 0.10, 0.16, 0.94 * a)
+        cr.fill_preserve()
+        cr.set_source_rgba(1, 0.80, 0.22, 0.85 * a)       # borda no amarelo do gaturamo
+        cr.set_line_width(1.5)
+        cr.stroke()
+        lay = PangoCairo.create_layout(cr)
+        lay.set_width((bl - 28) * Pango.SCALE)
+        lay.set_wrap(Pango.WrapMode.WORD_CHAR)
+        lay.set_markup("<span font='Inter Bold 11' foreground='#FFCC38'>Novidade na Gurim Store</span>\n"
+                       f"<span font='Inter 10.5' foreground='#F2F5FA'>{GLib.markup_escape_text(texto)}</span>\n"
+                       "<span font='Inter 9' foreground='#9FB0C8'>Clique para abrir a loja</span>", -1)
+        lay.set_height(-6)
+        lay.set_ellipsize(Pango.EllipsizeMode.END)
+        cr.move_to(bx + 14, by + 12)
+        cr.set_source_rgba(1, 1, 1, a)
+        PangoCairo.show_layout(cr, lay)
+
+    if quadro:                            # teste fora da tela: um quadro em PNG
+        sup = cairo.ImageSurface(cairo.FORMAT_ARGB32, L, A)
+        cr = cairo.Context(sup)
+        cr.set_source_rgb(0.85, 0.88, 0.92)
+        cr.paint()
+        cr.push_group()
+        desenhar(cr, tempo_quadro)
+        cr.pop_group_to_source()
+        cr.paint()
+        sup.write_to_png(quadro)
+        return
+
+    janela = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+    janela.set_title("Novidade no Gurim")
+    janela.set_wmclass("gurim-update-novidades", "Gurim Update")
+    janela.set_decorated(False)
+    janela.set_resizable(False)
+    janela.set_keep_above(True)
+    janela.set_skip_taskbar_hint(True)
+    janela.set_skip_pager_hint(True)
+    janela.set_accept_focus(False)
+    janela.set_type_hint(Gdk.WindowTypeHint.NOTIFICATION)
+    janela.set_default_size(L, A)
+    janela.set_app_paintable(True)
+    tela = janela.get_screen()
+    if tela.get_rgba_visual() and tela.is_composited():
+        janela.set_visual(tela.get_rgba_visual())
+    try:                                  # Wayland: uma camada acima das janelas, no canto de cima
+        gi.require_version("GtkLayerShell", "0.1")
+        from gi.repository import GtkLayerShell
+        if GtkLayerShell.is_supported():
+            GtkLayerShell.init_for_window(janela)
+            GtkLayerShell.set_layer(janela, GtkLayerShell.Layer.OVERLAY)
+            GtkLayerShell.set_namespace(janela, "gurim-novidades")
+            GtkLayerShell.set_anchor(janela, GtkLayerShell.Edge.TOP, True)
+            GtkLayerShell.set_anchor(janela, GtkLayerShell.Edge.RIGHT, True)
+            GtkLayerShell.set_margin(janela, GtkLayerShell.Edge.TOP, 48)
+            GtkLayerShell.set_margin(janela, GtkLayerShell.Edge.RIGHT, 12)
+    except (ValueError, ImportError):
+        geo = Gdk.Display.get_default().get_primary_monitor() or Gdk.Display.get_default().get_monitor(0)
+        if geo:                           # X11: o canto de cima à direita
+            g = geo.get_workarea()
+            janela.move(g.x + g.width - L - 12, g.y + 48)
+
+    inicio = time.monotonic()
+    area = Gtk.DrawingArea()
+    area.connect("draw", lambda _w, cr: desenhar(cr, time.monotonic() - inicio))
+    caixa = Gtk.EventBox()
+    caixa.set_visible_window(False)
+    caixa.add(area)
+    janela.add(caixa)
+
+    def clique(_w, ev):
+        if ev.y < 140 and ev.x < L - TAM - 20:            # o balão: abre a loja
+            try:
+                subprocess.Popen(["lume-store"], start_new_session=True,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError:
+                pass
+        Gtk.main_quit()
+        return True
+    caixa.connect("button-press-event", clique)
+
+    def passo():
+        if time.monotonic() - inicio > MOSTRAR_POR + 2.4:
+            Gtk.main_quit()
+            return False
+        area.queue_draw()
+        return True
+    GLib.timeout_add(16, passo)
+    janela.show_all()
+    Gtk.main()
+
+
+# ---------------------------------------------------------------- principal
+def principal(args):
+    if "--quadro" in args:
+        i = args.index("--quadro")
+        t = float(args[args.index("--tempo") + 1]) if "--tempo" in args else 3.0
+        mostrar("Gurim Effects 0.2 chegou. App novo no repositório: Gurim Discos!", quadro=args[i + 1], tempo_quadro=t)
+        return 0
+    if "--demonstracao" in args:
+        mostrar("App novo no repositório: Gurim Discos! Gurim Effects 0.2 chegou.")
+        return 0
+    if os.path.exists(DESLIGADO):
+        return 0
+    pacotes = indice()
+    if pacotes is None:
+        return 0                          # sem rede e sem listas: tenta na próxima vez
+    agora = time.time()
+    estado = conferir(pacotes, ler_estado(), agora)
+    pode = agora - estado.get("ultimo_aviso", 0) >= INTERVALO
+    if estado["pendentes"] and pode and (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+        texto = mensagem(estado["pendentes"])
+        estado["pendentes"] = []
+        estado["ultimo_aviso"] = agora
+        gravar_estado(estado)             # grava antes: um erro na janela não repete o aviso
+        mostrar(texto)
+    else:
+        gravar_estado(estado)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(principal(sys.argv[1:]))

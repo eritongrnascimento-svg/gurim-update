@@ -1,0 +1,47 @@
+#!/bin/bash
+# Só o pacote oficial, com listas independentes e sem resolução automática de dependências.
+set -euo pipefail
+export LC_ALL=C DEBIAN_FRONTEND=noninteractive PATH=/usr/sbin:/usr/bin:/sbin:/bin
+cd /
+desligado=/etc/gurim/update-auto-desligado
+[[ ! -e $desligado ]] || exit 0
+versao_local() {
+    local estado
+    estado=$(dpkg-query -W -f='${db:Status-Status} ${Version}' gurim-update 2>/dev/null || :)
+    if [[ $estado == installed\ * ]]; then
+        echo "${estado#installed }"
+    elif [[ -z $estado && -f /usr/bin/gurim-update ]]; then
+        sed -n 's/^VERSAO = "\([0-9.]*\)"$/\1/p' /usr/bin/gurim-update
+    fi
+}
+atual=$(versao_local)
+[[ -n $atual ]] || exit 0
+[[ -z $(apt-mark showhold gurim-update) ]] || exit 0
+auditoria=$(dpkg --audit)
+[[ -z $auditoria ]] || { echo "Pacotes pendentes. Atualização adiada."; exit 1; }
+dir=$(mktemp -d /var/tmp/gurim-update.XXXXXXXX)
+trap 'rm -rf -- "$dir"' EXIT
+cd "$dir"
+chmod 755 .
+mkdir lists
+echo 'deb [signed-by=/usr/share/keyrings/gurim-archive-keyring.gpg] https://eritongrnascimento-svg.github.io/gurim-apt stable main' >gurim.list
+op=(-o Dir::Etc::sourcelist="$dir/gurim.list" -o Dir::Etc::sourceparts=-
+    -o Dir::State::lists="$dir/lists" -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=
+    -o Acquire::Retries=2 -o Acquire::https::Timeout=25 -o Acquire::Languages=none)
+apt-get "${op[@]}" update --error-on=any
+nova=$(apt-cache "${op[@]}" policy gurim-update | awk '/Candidate:/ {print $2}')
+[[ $nova != '(none)' && -n $nova ]] || exit 0
+dpkg --compare-versions "$nova" gt "$atual" || exit 0
+plano=$(apt-get "${op[@]}" -s --no-remove --no-install-recommends install "gurim-update=$nova")
+awk '/^(Inst|Conf) / {if ($2 != "gurim-update") exit 1; if ($1=="Inst") n++}
+     /^(Remv|Purg) / {exit 1} END {if (n!=1) exit 1}' <<<"$plano"
+apt-get "${op[@]}" download "gurim-update=$nova"
+arquivos=(./*.deb)
+[[ ${#arquivos[@]} == 1 && ! -e $desligado ]] || exit 1
+deb=${arquivos[0]}
+[[ $(dpkg-deb -f "$deb" Package) == gurim-update && $(dpkg-deb -f "$deb" Version) == "$nova" ]]
+[[ -z $(dpkg-deb -f "$deb" Conflicts Breaks Replaces) ]]
+[[ $(versao_local) == "$atual" ]]
+[[ -z $(apt-mark showhold gurim-update) ]] || exit 0
+dpkg --no-act --refuse-downgrade --install "$deb"
+dpkg --refuse-downgrade --force-confold --install "$deb"

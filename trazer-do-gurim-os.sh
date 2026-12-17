@@ -7,13 +7,33 @@ OS=${1:-"../../Gurim OS"}
 S=$OS/sistema
 [[ -f $S/usr/bin/gurim-update ]] || { echo "Gurim OS não encontrado em $OS" >&2; exit 1; }
 rm -rf raiz
-for f in usr/bin/gurim-update usr/sbin/gurim-atualizar-sistema usr/libexec/gurim-update-instalar \
+for f in usr/libexec/gurim-update-auto usr/lib/systemd/system/gurim-update-auto.timer usr/lib/systemd/system/gurim-update-auto.service usr/bin/gurim-update usr/sbin/gurim-atualizar-sistema usr/libexec/gurim-update-instalar \
+         usr/libexec/gurim-update-fontes usr/libexec/gurim-update-drivers usr/libexec/gurim-update-limpeza \
          usr/share/gurim/update/apps.json usr/share/applications/gurim-update.desktop \
-         usr/share/polkit-1/actions/io.github.gurim.update.policy etc/xdg/autostart/gurim-update.desktop; do
+         usr/share/polkit-1/actions/io.github.gurim.update.policy usr/libexec/gurim-update-avisar \
+         usr/lib/systemd/user/gurim-update-avisar.service usr/lib/systemd/user/gurim-update-avisar.timer \
+         usr/libexec/gurim-update-novidades usr/lib/systemd/user/gurim-update-novidades.service \
+         usr/lib/systemd/user/gurim-update-novidades.timer \
+         usr/libexec/gurim-update-inicializacao usr/lib/systemd/system/gurim-kernels-limpeza.service \
+         usr/lib/systemd/system/gurim-kernels-limpeza.timer usr/libexec/gurim-ota-baixar \
+         usr/share/gurim/ota/chave-ota.gpg etc/gurim/ota.conf; do
     install -D -m "$( [[ $f == usr/*bin/* || $f == usr/libexec/* ]] && echo 755 || echo 644 )" "$S/$f" "raiz/$f"
 done
+install -D -m 644 "$OS/sistema-live/usr/lib/gurim/calamares/efi" raiz/usr/lib/gurim-update/gurim-ota-efi
+mkdir -p raiz/usr/lib/systemd/system/timers.target.wants
+ln -sf ../gurim-update-auto.timer raiz/usr/lib/systemd/system/timers.target.wants/
+# avisos ligados para todos ao instalar (sem script de instalação: o link vai no próprio pacote)
+mkdir -p raiz/usr/lib/systemd/user/timers.target.wants
+ln -sf ../gurim-update-avisar.timer raiz/usr/lib/systemd/user/timers.target.wants/gurim-update-avisar.timer
+ln -sf ../gurim-update-novidades.timer raiz/usr/lib/systemd/user/timers.target.wants/gurim-update-novidades.timer
 install -D -m 644 "$S/usr/lib/gurim/gurim_aparencia.py" raiz/usr/lib/gurim-update/gurim_aparencia.py
-install -D -m 644 "$S/usr/share/icons/hicolor/256x256/apps/gurim-logo.png" empacotamento/gurim-update.png
+install -D -m 644 "$S/usr/lib/gurim/gurim_motor.py" raiz/usr/lib/gurim-update/gurim_motor.py
+for m in gurim_fontes gurim_fontes_aba gurim_drivers gurim_drivers_aba gurim_limpeza_aba gurim_ota gurim_recovery_ota; do
+    install -D -m 644 "$S/usr/lib/gurim/$m.py" "raiz/usr/lib/gurim-update/$m.py"
+done
+install -D -m 644 "$S/usr/share/icons/hicolor/scalable/apps/gurim-update.svg" raiz/usr/share/icons/hicolor/scalable/apps/gurim-update.svg
+python3 -c "import gi,sys; gi.require_version('GdkPixbuf','2.0'); from gi.repository import GdkPixbuf; GdkPixbuf.Pixbuf.new_from_file_at_size(sys.argv[1],256,256).savev(sys.argv[2],'png',[],[])" \
+    "$S/usr/share/icons/hicolor/scalable/apps/gurim-update.svg" empacotamento/gurim-update.png
 v=$(grep -oP '^VERSAO = "\K[^"]+' raiz/usr/bin/gurim-update)
 echo "$v" > VERSION
 echo "Gurim Update $v trazido de $OS"

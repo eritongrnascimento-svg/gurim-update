@@ -1,0 +1,10 @@
+[Unit]
+Description=Atualizar somente o Gurim Update
+After=network-online.target
+ConditionPathExists=!/etc/gurim/update-auto-desligado
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/gurim-update-auto
+TimeoutStartSec=infinity
+Nice=10

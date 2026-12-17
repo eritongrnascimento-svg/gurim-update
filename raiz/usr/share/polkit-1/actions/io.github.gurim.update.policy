@@ -12,8 +12,60 @@
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
-      <allow_active>auth_admin_keep</allow_active>
+      <allow_active>auth_admin</allow_active>
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/gurim-update-instalar</annotate>
+  </action>
+  <action id="io.github.gurim.update.fontes">
+    <description>Change the software sources</description>
+    <description xml:lang="pt_BR">Mudar as fontes de software</description>
+    <message>Authentication is required to change the software sources</message>
+    <message xml:lang="pt_BR">O Gurim Update precisa da sua senha para mudar as fontes de software</message>
+    <icon_name>gurim-logo</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/gurim-update-fontes</annotate>
+  </action>
+  <action id="io.github.gurim.update.drivers">
+    <description>Change drivers and kernels</description>
+    <description xml:lang="pt_BR">Trocar drivers e kernels</description>
+    <message>Authentication is required to change drivers or kernels</message>
+    <message xml:lang="pt_BR">O Gurim Update precisa da sua senha para trocar drivers ou kernels</message>
+    <icon_name>gurim-logo</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/gurim-update-drivers</annotate>
+  </action>
+  <action id="io.github.gurim.update.inicializacao">
+    <description>Change boot menu, suspend mode and automatic kernel cleanup</description>
+    <description xml:lang="pt_BR">Mudar o menu de inicialização, a suspensão e a limpeza de kernels</description>
+    <message>Authentication is required to change how the system starts and sleeps</message>
+    <message xml:lang="pt_BR">O Gurim Update precisa da sua senha para mudar a inicialização e a suspensão</message>
+    <icon_name>gurim-logo</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/gurim-update-inicializacao</annotate>
+  </action>
+  <action id="io.github.gurim.update.limpeza">
+    <description>Clean up the system (unused packages, leftovers and junk files)</description>
+    <description xml:lang="pt_BR">Limpar o sistema (pacotes sem uso, restos e arquivos de lixo)</description>
+    <message>Authentication is required to clean up the system</message>
+    <message xml:lang="pt_BR">O Gurim Update precisa da sua senha para limpar o sistema</message>
+    <icon_name>gurim-logo</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/gurim-update-limpeza</annotate>
   </action>
 </policyconfig>

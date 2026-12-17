@@ -1,0 +1,59 @@
+#!/usr/bin/python3 -I
+"""Baixa e confere uma versão do Gurim OS do servidor de atualização (root; chamado pelo
+gurim-atualizar-sistema --ota CANAL).
+
+  gurim-ota-baixar --canal recente|estavel [--esperar VERSAO]
+
+Saída para a interface:  @@BAIXANDO <0..1> <texto>   e, no fim,  @@MIDIA <pasta>  ou  @@ISO <arquivo>
+--esperar: recusa se o canal mudou de versão desde que o usuário viu a oferta.
+"""
+import argparse
+import os
+import shutil
+import sys
+
+_aqui = os.path.dirname(os.path.realpath(__file__))
+sys.path[:0] = [os.path.join(_aqui, "../lib/gurim-update"), "/usr/lib/gurim-update", "/usr/lib/gurim"]
+import gurim_ota as O  # noqa: E402
+
+CACHE = "/var/cache/gurim-ota"
+ESTADO = "/var/lib/gurim-ota"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--canal", choices=("recente", "estavel"), required=True)
+    ap.add_argument("--esperar", default=None)
+    a = ap.parse_args()
+    if os.geteuid() != 0:
+        sys.exit("gurim-ota-baixar: precisa de root")
+    if not O.configurado():
+        sys.exit("gurim-ota-baixar: a chave do servidor de atualização não está no sistema")
+    os.umask(0o022)
+    os.makedirs(CACHE, mode=0o755, exist_ok=True)
+    trabalho = os.path.join(CACHE, ".trabalho")
+    print("@@BAIXANDO 0 Conferindo a lista de versões", flush=True)
+    try:
+        canais = O.ler_canais(estado=ESTADO, trabalho=trabalho)
+        entrada = canais["canais"][a.canal]
+        v = entrada["versao"]
+        if a.esperar and v != a.esperar:
+            raise O.ErroOta(f"O servidor mudou de {a.esperar} para {v} enquanto isso. Abra o Gurim Update de novo.")
+        if not O.caminho_seguro(v):
+            raise O.ErroOta("Versão com nome inválido.")
+        # só uma versão guardada por vez (são ~4,5 GB)
+        for velho in os.listdir(CACHE):
+            if velho not in (v, ".trabalho"):
+                shutil.rmtree(os.path.join(CACHE, velho), ignore_errors=True)
+        print(f"@@BAIXANDO 0 Gurim OS {entrada.get('nome') or v}", flush=True)
+
+        def progresso(feito, total, texto):
+            print(f"@@BAIXANDO {feito / total if total else 0:.4f} {texto}", flush=True)
+        tipo, caminho = O.baixar_versao(entrada, os.path.join(CACHE, v), trabalho, progresso)
+    except O.ErroOta as e:
+        sys.exit(f"gurim-ota-baixar: {e}")
+    print(f"@@{'MIDIA' if tipo == 'midia' else 'ISO'} {caminho}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,12 @@
+[Unit]
+Description=Gurim Update: confere atualizações 10 min depois de entrar e a cada 6 horas
+ConditionPathExists=!%h/.config/gurim/update-avisos-desligado
+
+[Timer]
+OnStartupSec=10min
+OnUnitActiveSec=6h
+RandomizedDelaySec=5min
+AccuracySec=5min
+
+[Install]
+WantedBy=timers.target

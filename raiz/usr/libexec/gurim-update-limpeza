@@ -1,0 +1,390 @@
+#!/usr/bin/python3 -I
+"""Gurim Update — limpeza do sistema (pacotes órfãos, restos de configuração e lixo).
+
+  gurim-update-limpeza plano                 sem root: mostra em JSON o que dá para limpar (e quanto)
+  gurim-update-limpeza lote <ids...>         como root (pkexec): monta o plano de novo e limpa só as
+                                             categorias pedidas
+  gurim-update-limpeza depois-de-atualizar   como root, chamado pelo gurim-update-instalar no fim de uma
+                                             atualização: limpa as categorias seguras (PADRAO_AUTO)
+
+Categorias:
+  orfaos      dependências que nenhum pacote usa mais (apt autoremove), com proteção
+  residuos    configurações que ficaram de pacotes já removidos (dpkg "rc")
+  cache-apt   pacotes .deb já instalados que ficaram baixados (apt-get clean)
+  flatpak     runtimes Flatpak que nenhum app usa mais
+  registros   diário do sistema (journal) acima de 200 MB ou mais velho que 4 semanas, e logs girados
+  temporarios arquivos em /tmp e /var/tmp sem uso há mais de 7 dias
+  falhas      relatórios de travamento (/var/crash) e core dumps (systemd-coredump)
+
+Proteções dos órfãos: nunca sai o kernel em uso, o kernel mais novo, os metapacotes do kernel, o driver
+NVIDIA instalado, os pacotes do Gurim, do Plasma, do boot (GRUB, shim, systemd) e tudo o que o Gurim OS
+instala (/usr/share/gurim/update/protegidos.txt). Antes de remover, o apt simula: se a simulação removesse
+qualquer pacote além dos pedidos, nada é removido. Autocontido: não importa nada de fora.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+ENV = {**os.environ, "LC_ALL": "C.UTF-8", "DEBIAN_FRONTEND": "noninteractive"}
+PROTEGIDOS = "/usr/share/gurim/update/protegidos.txt"
+PADRAO_AUTO = ("orfaos", "residuos", "cache-apt", "registros", "temporarios", "falhas")
+PADROES_PROTEGIDOS = re.compile(
+    r"^(gurim-.*|lume-store|linux-(generic|image-generic|headers-generic|firmware|signed-.*generic.*)"
+    r"|plasma-.*|kwin-.*|sddm.*|grub.*|shim.*|efibootmgr|systemd.*|libsystemd.*|udev|apt|dpkg|python3|"
+    r"pipewire.*|wireplumber|flatpak|network-manager|sudo.*|polkitd|.*-microcode|ubuntu-drivers-common)$")
+DIAS_TEMP = 7
+LIMITE_JOURNAL = 200 * 1024 * 1024
+TEMPO_JOURNAL = "4weeks"
+
+
+def rodar(args, timeout=300):
+    r = subprocess.run(args, capture_output=True, text=True, env=ENV, timeout=timeout, stdin=subprocess.DEVNULL)
+    return r.returncode, r.stdout + r.stderr
+
+
+def saida(args, timeout=300):
+    return rodar(args, timeout)[1]
+
+
+def tamanho_humano(n):
+    for un in ("B", "KB", "MB", "GB"):
+        if n < 1024 or un == "GB":
+            return (f"{n:.0f} {un}" if un == "B" else f"{n:.1f} {un}").replace(".", ",")
+        n /= 1024
+
+
+# ------------------------------------------------------------------ pacotes
+def kernel_em_uso():
+    return os.uname().release
+
+
+def protegidos():
+    nomes = set()
+    try:
+        with open(PROTEGIDOS, encoding="utf-8") as f:
+            nomes = {ln.strip() for ln in f if ln.strip() and not ln.startswith("#")}
+    except OSError:
+        pass
+    return nomes
+
+
+def kernels_instalados():
+    vers = set()
+    for ln in saida(["dpkg-query", "-W", "-f", "${Package} ${db:Status-Status}\n", "linux-image-*"]).splitlines():
+        p = ln.split()
+        if len(p) == 2 and p[1] == "installed":
+            m = re.match(r"^linux-image-(?:unsigned-)?(\d+\.\d+\.\d+-\d+-\w+)$", p[0])
+            if m:
+                vers.add(m.group(1))
+
+    def chave(v):
+        return [int(x) for x in re.findall(r"\d+", v)]
+    return sorted(vers, key=chave)
+
+
+def nvidia_instalado():
+    for ln in saida(["dpkg-query", "-W", "-f", "${Package} ${db:Status-Status}\n", "nvidia-driver-*"]).splitlines():
+        p = ln.split()
+        if len(p) == 2 and p[1] == "installed":
+            return p[0]
+    return ""
+
+
+def eh_protegido(pacote, extra, kernels_guardados, nvidia):
+    base = pacote.split(":")[0]
+    if base in extra or PADROES_PROTEGIDOS.match(base):
+        return True
+    for v in kernels_guardados:
+        if base.endswith(v) or base.endswith(v.rsplit("-", 1)[0]):
+            return True
+    if nvidia:
+        m = re.search(r"(\d+)", nvidia)      # ramo do driver em uso (ex.: 620): todos os pacotes dele ficam
+        if m and "nvidia" in base and re.search(rf"-{m.group(1)}(-|$)", base):
+            return True
+    return False
+
+
+def simular_remocao(args):
+    """Pacotes que o apt removeria (simulação)."""
+    _c, txt = rodar(["apt-get", "-s", "-q", *args])
+    return [m.group(1) for m in re.finditer(r"^(?:Remv|Purg) (\S+)", txt, re.M)]
+
+
+def tamanho_pacotes(nomes):
+    if not nomes:
+        return 0
+    total = 0
+    for ln in saida(["dpkg-query", "-W", "-f", "${Installed-Size}\n", *nomes]).splitlines():
+        if ln.strip().isdigit():
+            total += int(ln) * 1024
+    return total
+
+
+def orfaos():
+    candidatos = simular_remocao(["autoremove"])
+    kernels = kernels_instalados()
+    guardar = {kernel_em_uso()}
+    if kernels:
+        guardar.add(kernels[-1])
+    extra, nv = protegidos(), nvidia_instalado()
+    livres = [p for p in candidatos if not eh_protegido(p, extra, guardar, nv)]
+    presos = [p for p in candidatos if p not in livres]
+    return livres, presos
+
+
+def residuos():
+    r = []
+    for ln in saida(["dpkg-query", "-W", "-f", "${db:Status-Abbrev} ${Package}\n"]).splitlines():
+        p = ln.split()
+        if len(p) == 2 and p[0].startswith("rc"):
+            r.append(p[1])
+    return r
+
+
+# ------------------------------------------------------------------ arquivos
+def tamanho_caminho(caminho):
+    total = 0
+    if os.path.isfile(caminho) and not os.path.islink(caminho):
+        return os.path.getsize(caminho)
+    for raiz, _dirs, arqs in os.walk(caminho, onerror=lambda e: None):
+        for a in arqs:
+            try:
+                st = os.lstat(os.path.join(raiz, a))
+                total += st.st_size
+            except OSError:
+                pass
+    return total
+
+
+def debs_baixados(raiz="/"):
+    pasta = os.path.join(raiz, "var/cache/apt/archives")
+    try:
+        return [os.path.join(pasta, f) for f in os.listdir(pasta) if f.endswith(".deb")]
+    except OSError:
+        return []
+
+
+def temporarios(raiz="/", agora=None, dias=DIAS_TEMP):
+    """Arquivos comuns em /tmp e /var/tmp sem acesso nem mudança há mais de N dias (não segue links,
+    não entra em sockets, nem em pastas de sistema como .X11-unix e systemd-private-*)."""
+    agora = agora or time.time()
+    limite = agora - dias * 86400
+    r = []
+    for base in ("tmp", "var/tmp"):
+        topo = os.path.join(raiz, base)
+        try:
+            nomes = os.listdir(topo)
+        except OSError:
+            continue
+        for nome in nomes:
+            if nome.startswith((".X11-unix", ".ICE-unix", ".XIM-unix", ".font-unix", ".Test-unix",
+                                "systemd-private-", "snap-private-tmp", "flatpak-cache-")):
+                continue
+            for raiz_d, dirs, arqs in os.walk(os.path.join(topo, nome), onerror=lambda e: None) \
+                    if os.path.isdir(os.path.join(topo, nome)) and not os.path.islink(os.path.join(topo, nome)) \
+                    else [(topo, [], [nome])]:
+                dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(raiz_d, d))]
+                for a in arqs:
+                    c = os.path.join(raiz_d, a)
+                    try:
+                        st = os.lstat(c)
+                    except OSError:
+                        continue
+                    if (st.st_mode & 0o170000) != 0o100000:
+                        continue          # só arquivos comuns
+                    if max(st.st_atime, st.st_mtime, st.st_ctime) < limite:
+                        r.append((c, st.st_size))
+    return r
+
+
+def falhas(raiz="/"):
+    r = []
+    for base in ("var/crash", "var/lib/systemd/coredump"):
+        pasta = os.path.join(raiz, base)
+        try:
+            for f in os.listdir(pasta):
+                c = os.path.join(pasta, f)
+                if os.path.isfile(c) and not os.path.islink(c):
+                    r.append((c, os.path.getsize(c)))
+        except OSError:
+            pass
+    return r
+
+
+def logs_girados(raiz="/"):
+    r = []
+    pasta = os.path.join(raiz, "var/log")
+    for raiz_d, _dirs, arqs in os.walk(pasta, onerror=lambda e: None):
+        for a in arqs:
+            if re.search(r"\.(\d+)(\.gz|\.xz|\.zst)?$|\.gz$|\.old$", a):
+                c = os.path.join(raiz_d, a)
+                if os.path.isfile(c) and not os.path.islink(c):
+                    r.append((c, os.path.getsize(c)))
+    return r
+
+
+def journal_bytes():
+    txt = saida(["journalctl", "--disk-usage"])
+    m = re.search(r"take up ([\d.]+)\s*([KMGT]?)B?", txt)
+    if not m:
+        return 0
+    mult = {"": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}[m.group(2)]
+    return int(float(m.group(1)) * mult)
+
+
+def flatpak_sem_uso():
+    """Refs que o 'flatpak uninstall --unused' tiraria (lido da pergunta dele, respondendo não)."""
+    if not shutil.which("flatpak"):
+        return []
+    try:
+        r = subprocess.run(["flatpak", "uninstall", "--unused", "--system"], input="n\n", capture_output=True,
+                           text=True, env=ENV, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return re.findall(r"^\s*\d+\.\s+(\S+)", r.stdout, re.M)
+
+
+# ------------------------------------------------------------------ plano
+def plano(raiz="/"):
+    cats = []
+    livres, presos = orfaos()
+    cats.append({"id": "orfaos", "titulo": "Dependências que não são mais usadas",
+                 "descricao": "Pacotes instalados como dependência de algo que já saiu (apt autoremove). "
+                              "Kernel em uso, driver da placa e pacotes do Gurim ficam protegidos.",
+                 "itens": livres, "presos": presos, "bytes": tamanho_pacotes(livres), "padrao": True})
+    rc = residuos()
+    cats.append({"id": "residuos", "titulo": "Restos de programas removidos",
+                 "descricao": "Configurações que ficaram de pacotes que você já tirou.",
+                 "itens": rc, "bytes": 0, "padrao": True})
+    debs = debs_baixados(raiz)
+    cats.append({"id": "cache-apt", "titulo": "Pacotes baixados de atualizações",
+                 "descricao": "Arquivos .deb que já foram instalados e ficaram guardados.",
+                 "itens": [os.path.basename(d) for d in debs], "bytes": sum(tamanho_caminho(d) for d in debs),
+                 "padrao": True})
+    fp = flatpak_sem_uso()
+    cats.append({"id": "flatpak", "titulo": "Runtimes Flatpak sem uso",
+                 "descricao": "Bibliotecas de apps Flatpak que nenhum app instalado usa mais.",
+                 "itens": fp, "bytes": 0, "padrao": True})
+    j = journal_bytes()
+    lg = logs_girados(raiz)
+    cats.append({"id": "registros", "titulo": "Registros antigos do sistema",
+                 "descricao": "Diário do sistema acima de 200 MB ou com mais de 4 semanas, e logs antigos já girados.",
+                 "itens": [os.path.relpath(c, raiz) for c, _t in lg][:200],
+                 "bytes": max(0, j - LIMITE_JOURNAL) + sum(t for _c, t in lg), "padrao": True,
+                 "journal": j})
+    tmp = temporarios(raiz)
+    cats.append({"id": "temporarios", "titulo": "Arquivos temporários",
+                 "descricao": f"Arquivos em /tmp e /var/tmp sem uso há mais de {DIAS_TEMP} dias.",
+                 "itens": [os.path.relpath(c, raiz) for c, _t in tmp][:200], "bytes": sum(t for _c, t in tmp),
+                 "padrao": True, "parcial": os.geteuid() != 0})
+    fl = falhas(raiz)
+    cats.append({"id": "falhas", "titulo": "Relatórios de travamento",
+                 "descricao": "Relatórios de programas que travaram (/var/crash) e core dumps.",
+                 "itens": [os.path.basename(c) for c, _t in fl], "bytes": sum(t for _c, t in fl), "padrao": True})
+    return {"categorias": cats, "kernel": kernel_em_uso(), "nvidia": nvidia_instalado()}
+
+
+# ------------------------------------------------------------------ limpeza (root)
+def avisar(texto):
+    print("gurim-limpeza: " + texto, flush=True)
+
+
+def apagar_arquivos(lista):
+    liberado = 0
+    for c, t in lista:
+        try:
+            os.unlink(c)
+            liberado += t
+        except OSError:
+            pass
+    return liberado
+
+
+def limpar(ids, raiz="/"):
+    if os.geteuid() != 0:
+        print("erro: precisa rodar como root (pkexec)", file=sys.stderr)
+        return 2, 0
+    liberado, falhou = 0, False
+    apt = ["-y", "-q", "-o", "DPkg::Lock::Timeout=120", "-o", "Dpkg::Use-Pty=0"]
+    if "orfaos" in ids:
+        livres, presos = orfaos()
+        if presos:
+            avisar(f"protegidos (ficam): {' '.join(presos)}")
+        if livres:
+            removeria = set(simular_remocao(["remove", *livres]))
+            fora = sorted(removeria - set(livres))
+            if fora:
+                avisar("cancelado: o apt também removeria " + " ".join(fora[:20]))
+                falhou = True
+            else:
+                avisar(f"removendo {len(livres)} dependência(s) sem uso")
+                antes = tamanho_pacotes(livres)
+                c, txt = rodar(["apt-get", "remove", *apt, *livres], 1800)
+                print(txt, flush=True)
+                if c == 0:
+                    liberado += antes
+                else:
+                    falhou = True
+        else:
+            avisar("nenhuma dependência sem uso")
+    if "residuos" in ids:
+        rc = residuos()
+        if rc:
+            avisar(f"apagando configurações de {len(rc)} programa(s) removido(s)")
+            c, txt = rodar(["dpkg", "--purge", *rc], 600)
+            print(txt, flush=True)
+            falhou |= c != 0
+    if "cache-apt" in ids:
+        debs = debs_baixados(raiz)
+        antes = sum(tamanho_caminho(d) for d in debs)
+        avisar("apagando os pacotes já baixados")
+        c, _txt = rodar(["apt-get", "clean"], 300)
+        if c == 0:
+            liberado += antes
+    if "flatpak" in ids and shutil.which("flatpak"):
+        avisar("tirando runtimes Flatpak sem uso")
+        c, txt = rodar(["flatpak", "uninstall", "--unused", "--system", "-y", "--noninteractive"], 1800)
+        print(txt, flush=True)
+    if "registros" in ids:
+        antes = journal_bytes()
+        avisar("encolhendo o diário do sistema")
+        rodar(["journalctl", f"--vacuum-size={LIMITE_JOURNAL // 1024 // 1024}M", f"--vacuum-time={TEMPO_JOURNAL}"])
+        liberado += max(0, antes - journal_bytes())
+        liberado += apagar_arquivos(logs_girados(raiz))
+    if "temporarios" in ids:
+        avisar("apagando arquivos temporários antigos")
+        liberado += apagar_arquivos(temporarios(raiz))
+    if "falhas" in ids:
+        avisar("apagando relatórios de travamento")
+        liberado += apagar_arquivos(falhas(raiz))
+    avisar(f"liberado {tamanho_humano(liberado)}")
+    print(json.dumps({"liberado": liberado, "erro": falhou}), flush=True)
+    return (1 if falhou else 0), liberado
+
+
+def principal(args):
+    if not args:
+        print(__doc__)
+        return 2
+    if args[0] == "plano":
+        print(json.dumps(plano(), ensure_ascii=False))
+        return 0
+    if args[0] == "lote":
+        validos = {"orfaos", "residuos", "cache-apt", "flatpak", "registros", "temporarios", "falhas"}
+        ids = [x for x in args[1:] if x in validos]
+        if not ids:
+            print("erro: nenhuma categoria válida", file=sys.stderr)
+            return 2
+        return limpar(ids)[0]
+    if args[0] == "depois-de-atualizar":
+        return limpar(PADRAO_AUTO)[0]
+    print("erro: comando desconhecido", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(principal(sys.argv[1:]))

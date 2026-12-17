@@ -1,0 +1,63 @@
+#!/bin/bash
+# Transação offline para o alvo do Calamares e do atualizador OTA.
+set -euo pipefail
+ROOT=$(realpath -e "${1:?informe a raiz do alvo}")
+[[ $ROOT != / && -f $ROOT/var/lib/dpkg/status ]] || { echo "Alvo EFI inválido"; exit 1; }
+[[ -d /sys/firmware/efi || ${2:-} == --simular ]] || { echo "BIOS: mantendo o GRUB para PC"; exit 0; }
+POOL=${GURIM_POOL:-/cdrom/pool}
+export DEBIAN_FRONTEND=noninteractive LC_ALL=C
+pacotes=(grub-efi-amd64 grub-efi-amd64-bin grub-efi-amd64-signed grub-efi-amd64-unsigned mokutil shim-signed)
+arquivos=()
+for pkg in "${pacotes[@]}"; do
+    mapfile -d '' -t itens < <(find "$POOL" -type f -name "${pkg}_*.deb" -print0)
+    [[ ${#itens[@]} == 1 && $(dpkg-deb -f "${itens[0]}" Package) == "$pkg" ]] ||
+        { echo "Pacote EFI ausente, inválido ou duplicado: $pkg"; exit 1; }
+    arquivos+=("${itens[0]}")
+done
+opcoes=(--no-install-recommends -o Dir::Etc::sourcelist= -o Dir::Etc::sourceparts=
+        -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=)
+retirar=()
+for pkg in grub-gfxpayload-lists grub-pc; do
+    if dpkg-query --admindir="$ROOT/var/lib/dpkg" -W -f='${Status}' "$pkg" 2>/dev/null | grep -q 'ok installed'; then
+        retirar+=("$pkg-")
+    fi
+done
+# Simular antes da cópia e repetir no alvo antes de executar a transação.
+conferir() {
+    local plano
+    plano=$("$@") || { echo "$plano"; return 1; }
+    echo "$plano"
+    if awk '/^(Remv|Purg) / && $2 !~ /^(grub-pc|grub-gfxpayload-lists)(:amd64)?$/ {bad=1} END {exit !bad}' <<<"$plano"; then
+        echo "O APT propôs remoções inesperadas"; return 1
+    fi
+}
+if [[ ${2:-} == --simular ]]; then
+    conferir apt-get -s "${opcoes[@]}" -o Dir::State::status="$ROOT/var/lib/dpkg/status" install "${arquivos[@]}" "${retirar[@]}"
+    exit 0
+fi
+pasta=$(mktemp -d "$ROOT/var/tmp/gurim-efi.XXXXXXXX")
+dkms=$ROOT/var/lib/dkms
+limpar() {
+    if [[ -d $pasta/dkms ]]; then
+        [[ ! -e $dkms ]] || { echo "DKMS preservado em $pasta/dkms"; return 1; }
+        mv "$pasta/dkms" "$dkms"
+    fi
+    rm -f -- "$pasta"/*.deb
+    rmdir "$pasta"
+}
+trap limpar EXIT
+chmod 755 "$pasta"
+cp -- "${arquivos[@]}" "$pasta/"
+debs=()
+for f in "$pasta"/*.deb; do debs+=("${f#"$ROOT"}"); done
+conferir chroot "$ROOT" apt-get -s "${opcoes[@]}" install "${debs[@]}" "${retirar[@]}"
+echo "grub-efi-amd64 grub2/update_nvram boolean false" | chroot "$ROOT" debconf-set-selections
+# Evitar a geração de uma chave MOK temporária pelo postinst do shim.
+if [[ -d $dkms ]]; then mv "$dkms" "$pasta/dkms"; fi
+chroot "$ROOT" apt-get -y "${opcoes[@]}" install "${debs[@]}" "${retirar[@]}"
+for pkg in "${pacotes[@]}"; do
+    chroot "$ROOT" dpkg-query -W -f='${Status}' "$pkg" | grep -q 'ok installed' ||
+        { echo "ERRO: $pkg não ficou instalado"; exit 1; }
+done
+chroot "$ROOT" apt-get -s "${opcoes[@]}" check
+echo "GRUB EFI e shim assinados instalados"
