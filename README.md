@@ -1,44 +1,25 @@
 # Gurim Update
 
 Atualizações do [Gurim OS](https://github.com/eritongrnascimento-svg/gurim-os) com o risco de cada uma:
-sistema (APT), Plasma, apps Flatpak e apps do Gurim (releases do GitHub). Nunca instala sozinho e nunca
+sistema (APT), Plasma, apps Flatpak e apps do Gurim (repositório APT assinado). Nunca instala sozinho e nunca
 remove pacotes. Também instala uma versão nova do Gurim OS a partir da ISO, sem formatar (no Btrfs, o
 sistema anterior fica guardado e dá para voltar).
 
-## Baixar
+## Instalar
 
-Na página de [releases](https://github.com/eritongrnascimento-svg/gurim-update/releases/latest):
+O Gurim Update já vem no Gurim OS e se atualiza pelo [repositório APT do Gurim](https://github.com/eritongrnascimento-svg/gurim-apt).
+**Este repositório tem só o código-fonte:** as versões novas não são publicadas em Releases. As releases 1.0.0 e 1.0.1
+são antigas e não devem ser usadas.
 
-| Arquivo | Para quê |
-|---|---|
-| `gurim-update_<versão>_all.deb` | Instalar no Gurim OS. Depois disso ele se atualiza pelo próprio Gurim Update. |
-| `gurim-update-<versão>-x86_64.AppImage` | Usar sem instalar. |
-| `gurim-update-<versão>` | Executável de um arquivo só, sem instalar. |
-| `SHA256SUMS` | Conferir os arquivos baixados. |
+## Código e pacote
 
-```bash
-sudo apt install ./gurim-update_*_all.deb
-```
+`raiz/` é o conteúdo do pacote, igual ao distribuído no APT. A tag tem o número da versão do pacote.
 
 ```bash
-chmod +x gurim-update-*-x86_64.AppImage && ./gurim-update-*-x86_64.AppImage
+./empacotar.sh    # gera o pacote em dist/
 ```
 
-```bash
-sha256sum -c SHA256SUMS --ignore-missing
-```
-
-O AppImage e o executável usam o Python e o GTK 3 do sistema: no Ubuntu e derivados, `python3-gi` e
-`gir1.2-gtk-3.0`. As partes que precisam de administrador pedem a senha pelo `pkexec`.
-
-## Para quem mantém
-
-O código é mantido no projeto do Gurim OS (`sistema/`). Para publicar uma versão:
-
-1. `./trazer-do-gurim-os.sh` copia os arquivos para `raiz/` e lê a versão (`VERSAO` no `gurim-update`).
-2. `./empacotar.sh` gera o `.deb`, o executável e, com o `appimagetool`, o AppImage em `dist/` (para testar).
-3. Atualize o `NOVIDADES.md`, faça o commit e envie a tag `v<versão>`: o GitHub Actions gera os três formatos
-   e publica a release com o `SHA256SUMS`.
+Achou uma falha? Veja [SECURITY.md](SECURITY.md).
 
 ## Licença
 

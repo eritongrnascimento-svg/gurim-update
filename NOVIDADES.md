@@ -1,7 +1,7 @@
 ## Gurim Update 1.4.3
 
 - **Apps do Gurim pelo repositório assinado**. O Gurim Update, a Gurim Store e o Nexus Boot se atualizam pelo
-  APT do Gurim, junto com o resto do sistema. As releases continuam no GitHub para quem usa outros sistemas.
+  APT do Gurim, junto com o resto do sistema. O GitHub tem só o código-fonte.
 - **Janela em paisagem**. O Gurim Update abre largo, como os outros apps do Gurim; as abas rolam por dentro.
 
 ## Gurim Update 1.4.2
