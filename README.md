@@ -8,8 +8,7 @@ sistema anterior fica guardado e dá para voltar).
 ## Instalar
 
 O Gurim Update já vem no Gurim OS e se atualiza pelo [repositório APT do Gurim](https://github.com/eritongrnascimento-svg/gurim-apt).
-**Este repositório tem só o código-fonte:** as versões novas não são publicadas em Releases. As releases 1.0.0 e 1.0.1
-são antigas e não devem ser usadas.
+**Este repositório tem só o código-fonte:** não há pacotes para baixar em Releases.
 
 ## Código e pacote
 
