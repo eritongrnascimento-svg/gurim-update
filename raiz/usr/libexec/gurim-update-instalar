@@ -81,6 +81,20 @@ if [[ $1 == --reparar ]]; then
     exit
 fi
 
+# Atualiza o próprio Update antes dos demais pacotes da transação.
+atualizar_update() {
+    local instalado
+    instalado=$(dpkg-query -W -f='${db:Status-Status}' gurim-update 2>/dev/null || true)
+    [[ $instalado == installed ]] || return 0
+    reparo "atualizando o Gurim Update antes dos outros programas"
+    apt-get install -y -q --only-upgrade --no-remove "${TRAVA[@]}" "${CONF[@]}" "${STATUS[@]}" gurim-update </dev/null
+}
+
+if [[ $1 == --atualizar-update ]]; then
+    atualizar_update
+    exit $?
+fi
+
 LIMPEZA=/usr/libexec/gurim-update-limpeza
 [[ $(dirname "$(readlink -f "$0")") == /usr/libexec ]] || LIMPEZA=$(dirname "$(readlink -f "$0")")/gurim-update-limpeza
 # Limpeza depois de atualizar (padrão ligado no app): dependências sem uso, restos, downloads, lixo.
@@ -102,11 +116,13 @@ if [[ $1 == --apt ]]; then
     shift
     (( $# )) || { echo "nenhum pacote informado" >&2; exit 2; }
     nomes_validos "$@"
+    atualizar_update || exit $?
     instalar() {
         # A primeira versão dos dois aplicativos veio na ISO como arquivos avulsos.
         # Só esses dois podem entrar sem --only-upgrade e apenas onde já existem.
         local p avulsos=() normais=()
         for p in "$@"; do
+            [[ $p == gurim-update ]] && continue
             if [[ ( $p == gurim-teclado || $p == gurim-jogos ) && -x /usr/bin/$p ]] &&
                [[ $(dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null) != installed ]]; then
                 avulsos+=("$p")
