@@ -37,7 +37,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSAO = "1.4.3"
+VERSAO = "1.5.5"
 # Instalado (.deb ou Gurim OS): tudo em /usr. Portátil (AppImage ou executável): tudo ao lado deste arquivo,
 # em <pasta>/usr; as partes que rodam como root vão para ~/.cache, porque o root não lê dentro do AppImage.
 RAIZ_APP = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -726,7 +726,7 @@ def instalar_terminal(nomes):
         limpar = False
     apt, flatpaks, gurim = sim["apt"], [i[3] for i in sim["flatpak"]], [i[3] for i in sim["gurim"]]
     partes = [p for p in (apt, flatpaks, gurim) if p]
-    peso = 100.0 / len(partes)
+    peso = 100.0 / (len(partes) + (1 if partes and not apt else 0))
     base = 0.0
     erros = []
 
@@ -742,7 +742,14 @@ def instalar_terminal(nomes):
                 ultimas.append(linha.strip())
         return p.wait(), ultimas
 
-    if apt:
+    if partes and not apt:
+        falar(base, "Atualizando o Gurim Update antes dos outros programas…")
+        codigo, ultimas = ajudante(["--atualizar-update"])
+        if codigo:
+            erros.append([l for l in ultimas if l.startswith(("E:", "Erro"))][-1:] or ultimas[-1:] or
+                         ["não foi possível atualizar o Gurim Update"])
+        base += peso
+    if apt and not erros:
         falar(base, f"Atualizando {len(apt)} pacote(s) do sistema…")
         codigo, ultimas = ajudante([*(["--limpar"] if limpar and not gurim else []), "--apt", *apt])
         if codigo:
@@ -1433,11 +1440,21 @@ def janela():
             limpar = gurim_limpeza_aba.limpar_depois_ligado()
             limpar_apt = ["--limpar"] if limpar and apt and not gurim else []
             limpar_gurim = ["--limpar"] if limpar and gurim else []
-            peso = 1.0 / max(1, len(partes))
+            peso = 1.0 / max(1, len(partes) + (1 if partes and not apt else 0))
             base = 0.0
 
             def prog(f):
                 GLib.idle_add(self.progresso.set_fraction, min(1.0, base + f * peso))
+            if partes and not apt:
+                GLib.idle_add(self.status.set_text, "Atualizando o Gurim Update antes dos outros programas…")
+                self.registrar("== Gurim Update: atualização prioritária")
+                codigo, saida = self.rodar_ajudante(["--atualizar-update"], prog)
+                self.registro_tentativa += saida
+                if codigo:
+                    ultimas = [l for l in saida.strip().splitlines() if l.startswith(("E:", "Erro"))]
+                    erros.append("Gurim Update: " + ((ultimas or saida.strip().splitlines() or
+                                                       ["não foi possível atualizar o Gurim Update"])[-1]))
+                base += peso
             if apt:
                 GLib.idle_add(self.status.set_text, f"Atualizando {len(apt)} pacote(s) do sistema…")
                 self.registrar(f"== Sistema (APT): {' '.join(apt)}")

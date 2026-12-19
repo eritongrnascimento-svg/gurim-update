@@ -1,3 +1,8 @@
+## Gurim Update 1.5.5
+
+- **Atualização prioritária:** o Gurim Update atualiza a si próprio antes de outros programas, com `--no-remove`; se a atualização dele falhar, a sequência é interrompida.
+- **Correção de execução após a 0.5.4:** o instalador repara permissões de execução de componentes Gurim afetados e tenta reativar o agente Polkit da sessão.
+
 ## Gurim Update 1.4.3
 
 - **Apps do Gurim pelo repositório assinado**. O Gurim Update, a Gurim Store e o Nexus Boot se atualizam pelo
