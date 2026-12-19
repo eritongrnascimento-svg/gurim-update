@@ -54,6 +54,30 @@ if [ "$1" = configure ] && [ -f "$led" ] && [ ! -L "$led" ] &&
    [ "$(sha256sum "$led" | cut -d ' ' -f1)" = 9ccda5d31ceecef12f7d2ab3c2b00dd3ba90cfbf9f3c5eb50e7f0924a461fe19 ]; then
     chmod 0755 "$led" && corrigido=yes
 fi
+# Gurim OS 0.5.4: programas do Gurim saíram sem permissão de execução. Sem o gurim-polkit-agente não existe
+# janela de senha ("Error creating textual authentication agent") e nada que peça administrador funciona.
+if [ "$1" = configure ]; then
+    for f in gurim-polkit-agente gurim-tema-vigia gurim-botoes-gtk gurim-teclado-led; do
+        f=/usr/lib/gurim/$f
+        if [ -f "$f" ] && [ ! -L "$f" ] && [ ! -x "$f" ] && [ "$(stat -c %u:%g "$f")" = 0:0 ]; then
+            chmod 0755 "$f"
+            [ "$f" != "$led" ] || corrigido=yes
+        fi
+    done
+    # quem já está com a sessão aberta recebe a janela de senha na hora, sem reiniciar
+    if [ -x /usr/lib/gurim/gurim-polkit-agente ] && [ -d /run/systemd/system ] &&
+       ! systemd-detect-virt --chroot --quiet; then
+        for d in /run/user/[1-9]*; do
+            u=$(id -nu "${d##*/}" 2>/dev/null) || continue
+            senha() { timeout 10 runuser -u "$u" -- env XDG_RUNTIME_DIR="$d" systemctl --user "$@" >/dev/null 2>&1; }
+            if senha is-active plasma-workspace.target && ! senha is-active plasma-polkit-agent.service; then
+                senha daemon-reload || true
+                senha reset-failed plasma-polkit-agent.service || true
+                senha start plasma-polkit-agent.service || true
+            fi
+        done
+    fi
+fi
 if [ "$1" = configure ] && [ -d /run/systemd/system ] && ! systemd-detect-virt --chroot --quiet; then
     systemctl daemon-reload || true
     if [ "$corrigido" = yes ] && systemctl is-enabled --quiet gurim-teclado.service &&
