@@ -1,3 +1,7 @@
+## Gurim Update 1.5.6
+
+- **Listas APT:** verifica o resultado da atualização do PackageKit e avisa quando a operação termina com falha, mesmo sem exceção do D-Bus. A consulta de atualizações continua usando os índices locais e informa a idade disponível.
+
 ## Gurim Update 1.5.5
 
 - **Atualização prioritária:** o Gurim Update atualiza a si próprio antes de outros programas, com `--no-remove`; se a atualização dele falhar, a sequência é interrompida.

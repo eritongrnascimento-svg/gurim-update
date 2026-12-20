@@ -28,22 +28,24 @@ cat > "$D/DEBIAN/control" <<EOF
 Package: gurim-update
 Version: $V
 Architecture: all
-Maintainer: Gurim OS <271584996+eritongrnascimento-svg@users.noreply.github.com>
+Maintainer: Gurim OS <contato@gurimos.cloud>
 Depends: gurim-archive-keyring, python3, python3-gi, gir1.2-gtk-3.0, python3-cairo, pkexec | policykit-1, rsync, gpgv, apt, debconf, ca-certificates, dpkg-repack
 Recommends: gir1.2-gtklayershell-0.1, flatpak, gir1.2-flatpak-1.0, kdialog, btrfs-progs, libnotify-bin, squashfs-tools
 Section: admin
 Priority: optional
 Homepage: https://github.com/eritongrnascimento-svg/gurim-update
-Description: Atualizações do Gurim OS com o risco de cada uma
- Junta as atualizações do sistema (APT), do Plasma, dos apps Flatpak e dos apps do Gurim
- (releases do GitHub). Somente o próprio Gurim Update se atualiza sozinho por padrão. Aba Limpeza: dependências sem uso, restos
- de programas e lixo do sistema (por padrão depois de cada atualização). Também instala uma
- versão nova do Gurim OS sem formatar (com cópia de segurança no Btrfs): pela ISO ou baixada
- do servidor de atualização do Gurim, com assinatura e SHA-256 conferidos antes de instalar.
+Description: Atualizações do Gurim OS com avaliação de risco
+ Reúne atualizações do APT, Plasma, Flatpak e apps do Gurim.
+ O usuário escolhe os itens que deseja instalar e pode ver o risco.
+ Também oferece limpeza do sistema e instalação por ISO ou OTA,
+ com verificação da assinatura e do SHA-256 antes de instalar.
 EOF
 # /etc/gurim/ota.conf é conffile (o usuário pode apontar para outro servidor sem perder na atualização)
 ( cd "$D" && find etc -type f 2>/dev/null | sed 's|^|/|' ) > "$D/DEBIAN/conffiles"
 [[ -s $D/DEBIAN/conffiles ]] || rm -f "$D/DEBIAN/conffiles"
+install -Dm644 empacotamento/copyright "$D/usr/share/doc/gurim-update/copyright"
+install -Dm644 empacotamento/changelog "$D/usr/share/doc/gurim-update/changelog"
+gzip -9n "$D/usr/share/doc/gurim-update/changelog"
 cat > "$D/DEBIAN/postinst" <<'POST'
 #!/bin/sh
 set -e

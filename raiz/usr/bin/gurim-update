@@ -37,7 +37,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSAO = "1.5.5"
+VERSAO = "1.5.6"
 # Instalado (.deb ou Gurim OS): tudo em /usr. Portátil (AppImage ou executável): tudo ao lado deste arquivo,
 # em <pasta>/usr; as partes que rodam como root vão para ~/.cache, porque o root não lê dentro do AppImage.
 RAIZ_APP = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -185,12 +185,21 @@ def apt_listas_idade():
 
 
 def apt_atualizar_listas():
-    """Atualiza a lista de pacotes pelo PackageKit (sem senha para a sessão ativa)."""
+    """Atualiza as listas pelo PackageKit e verifica o resultado da transação síncrona."""
     try:
         import gi
         gi.require_version("PackageKitGlib", "1.0")
         from gi.repository import PackageKitGlib as PK
-        PK.Client().refresh_cache(False, None, lambda *a: None, None)
+        resultado = PK.Client().refresh_cache(False, None, lambda *a: None, None)
+        codigo = resultado.get_exit_code()
+        if codigo != PK.ExitEnum.SUCCESS:
+            nome = getattr(codigo, "value_nick", str(codigo))
+            erro = resultado.get_error_code()
+            detalhe = ""
+            if erro is not None:
+                tipo = erro.get_code()
+                detalhe = "; tipo de erro " + getattr(tipo, "value_nick", str(tipo))
+            return f"PackageKit terminou sem atualizar as listas ({nome}{detalhe})"
         return None
     except Exception as e:  # sem PackageKit ou sem rede: segue com a lista que já existe
         return str(e)
@@ -1192,9 +1201,12 @@ def janela():
                 c.pack_start(rotulo("Não foi possível consultar o sistema: " + lev["erro"], "gu-aviso"),
                              False, False, 0)
             idade = lev.get("idade_listas")
-            if lev.get("aviso_listas") and idade is not None:
-                c.pack_start(rotulo(f"Lista de pacotes não atualizada agora (sem rede?); usando a de "
-                                    f"{int(idade // 3600)} h atrás.", "gu-aviso"), False, False, 0)
+            if lev.get("aviso_listas"):
+                idade_txt = (f" O índice local mais recente é de {int(idade // 3600)} h atrás."
+                             if idade is not None else " Não foi possível determinar a idade do cache local.")
+                c.pack_start(rotulo(f"Não foi possível atualizar a lista de pacotes: "
+                                    f"{lev['aviso_listas']}. Usando os índices locais.{idade_txt}", "gu-aviso"),
+                             False, False, 0)
             if lev["remover"]:
                 card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
                 card.get_style_context().add_class("gu-card")
