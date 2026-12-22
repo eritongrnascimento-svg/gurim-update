@@ -215,10 +215,14 @@ class Disco:
         for n in os.listdir(self.pasta):       # sobra de uma criação que não terminou: nunca foi um snapshot
             if n.endswith(".parcial") and RE_ID.fullmatch(n[:-8]):
                 self._tirar_snapshot(n)
-        ident = time.strftime("%Y%m%d-%H%M%S")
-        final = os.path.join(self.pasta, ident)
-        if os.path.lexists(final):
-            raise Falha("já existe um snapshot deste instante; tente de novo")
+        for _ in range(30):                     # dois pedidos no mesmo segundo: o segundo espera a vez
+            ident = time.strftime("%Y%m%d-%H%M%S")
+            final = os.path.join(self.pasta, ident)
+            if not os.path.lexists(final):
+                break
+            time.sleep(0.1)
+        else:
+            raise Falha("já existe um snapshot deste instante; confira o relógio do computador")
         parcial = final + ".parcial"
         os.mkdir(parcial, 0o700)
         try:

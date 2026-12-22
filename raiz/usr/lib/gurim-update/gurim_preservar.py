@@ -249,10 +249,14 @@ class Troca:
         if not self.base or self.o.resgatar:
             return
         for c, h in self.base.items():
-            if c.startswith(("etc/systemd/system/", "etc/systemd/user/")) and ".wants/" in c and h.startswith("link:"):
+            # não só os .wants: o apelido (Alias=, como dbus-org.bluez.service) também deixa o serviço ligado
+            if c.startswith(("etc/systemd/system/", "etc/systemd/user/")) and h.startswith("link:"):
+                if os.path.basename(c) in ("display-manager.service", "default.target"):
+                    continue        # sem eles não há tela de login
                 v, n = os.path.join(self.v, c), os.path.join(self.n, c)
                 if not os.path.lexists(v) and os.path.islink(n):
-                    unidade = os.path.basename(c)
+                    alvo = h[5:]    # getty@tty1.service aponta para getty@.service
+                    unidade = os.path.basename(c if alvo == "/dev/null" else alvo)
                     # só se a unidade ainda existia lá: senão foi o pacote que saiu, e não uma escolha
                     if any(os.path.lexists(os.path.join(self.v, p, unidade)) for p in
                            ("usr/lib/systemd/system", "usr/lib/systemd/user", "etc/systemd/system", "etc/systemd/user")):

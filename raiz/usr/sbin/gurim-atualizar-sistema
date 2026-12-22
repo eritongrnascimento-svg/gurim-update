@@ -1365,6 +1365,7 @@ atualizar_no_lugar() {
     montar_sistema "$r"
     ajustes_do_instalador "$r" "$tinha_efi"
     reinstalar_seus "$r" "${pacotes[@]}"
+    motor_no_novo "$r"
     sem_timeshift "$r"
     configuracoes_prontas "$r"
     inicializacao "$r"
