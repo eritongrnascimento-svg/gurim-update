@@ -10,6 +10,9 @@ cd "$(dirname "$(readlink -f "$0")")"
 V=$(cat VERSION)
 grep -q "^VERSAO = \"$V\"" raiz/usr/bin/gurim-update || { echo "VERSION ($V) diferente do VERSAO do app" >&2; exit 1; }
 rm -rf dist; mkdir -p dist
+# Todas as datas vêm do changelog: a mesma fonte gera sempre os mesmos arquivos
+export SOURCE_DATE_EPOCH TZ=UTC; SOURCE_DATE_EPOCH=$(date -d "$(sed -n 's/^ -- .*>  //p' empacotamento/changelog | head -n 1)" +%s)
+datas() { find "$1" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +; }
 # Montagem fora do disco do projeto: o NTFS/exFAT não guarda as permissões que o dpkg-deb exige
 T=$(mktemp -d -p "${XDG_RUNTIME_DIR:-/tmp}" gurim-update.XXXX); trap 'rm -rf "$T"' EXIT
 permissoes() {  # pastas 755, arquivos 644, programas 755
@@ -92,6 +95,7 @@ if [ "$1" = configure ] && [ -d /run/systemd/system ] && ! systemd-detect-virt -
 fi
 POST
 chmod 755 "$D/DEBIAN/postinst"
+datas "$D"
 dpkg-deb --root-owner-group -Zxz --build "$D" "dist/gurim-update_${V}_all.deb" >/dev/null
 
 # ------------------------------------------------------------ executável (zipapp)
@@ -121,6 +125,7 @@ if not os.path.exists(pronto):
 app = os.path.join(base, "usr/bin/gurim-update")
 os.execv(sys.executable, [sys.executable, app, *sys.argv[1:]])
 EOF
+datas "$E"
 python3 -m zipapp "$E" -p "/usr/bin/env python3" -o "dist/gurim-update-$V"
 chmod 755 "dist/gurim-update-$V"
 

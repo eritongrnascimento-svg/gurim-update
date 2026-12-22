@@ -1,3 +1,10 @@
+## Gurim Update 1.6.1
+
+- **Trocar de versão ficou bem mais rápido.** O sistema novo é copiado com todos os núcleos do processador.
+- **Seus programas voltam de uma vez só.** Se um não puder voltar, os outros não esperam mais por ele.
+- **Download menor** para quem não tem placa NVIDIA: o driver dela, de cerca de 580 MB, não é mais baixado.
+- **Mostra quanto tempo levou** cada etapa e a troca inteira.
+
 ## Gurim Update 1.6.0
 
 - **Conserta sozinho e tenta de novo.** Download estragado, lista velha, relógio errado, instalação pela metade e outras

@@ -32,6 +32,8 @@ if not os.path.isfile(CHAVE) and os.path.isfile(_CHAVE_JUNTO):
 BASE_PADRAO = "https://dl.gurimos.cloud/gurim"
 # Da árvore da ISO, só o que o gurim-atualizar-sistema usa (o menu de boot da ISO não precisa vir)
 PASTAS_DA_ATUALIZACAO = ("casper/", "pool/", "dists/", ".disk/")
+# O driver NVIDIA da mídia (~580 MB) só serve para quem tem placa NVIDIA
+PASTA_NVIDIA = "pool/non-free/n/nvidia-gurim/"
 LIMITE_MANIFESTO = 64 * 1024 * 1024
 
 
@@ -150,20 +152,40 @@ def baixar_manifesto(entrada, trabalho, url_base=None):
     return m
 
 
-def arquivos_da_atualizacao(manifesto):
-    return [a for a in manifesto["arvore"] if a["caminho"].startswith(PASTAS_DA_ATUALIZACAO)]
+def tem_nvidia(pci="/sys/bus/pci/devices", dpkg="/var/lib/dpkg/info"):
+    """Placa de vídeo NVIDIA presente, ou driver dela instalado (placa externa desligada). Na dúvida, sim."""
+    def ler(d, nome):
+        with open(os.path.join(pci, d, nome), encoding="ascii") as f:
+            return int(f.read().strip(), 16)
+    try:
+        if any(ler(d, "vendor") == 0x10de and ler(d, "class") >> 16 == 0x03 for d in os.listdir(pci)):
+            return True
+        return any(re.match(r"nvidia-driver-\d", n) for n in os.listdir(dpkg))
+    except (OSError, ValueError):
+        return True
 
 
-def _sha256_arquivo(caminho):
+def arquivos_da_atualizacao(manifesto, nvidia=None):
+    nvidia = tem_nvidia() if nvidia is None else nvidia
+    return [a for a in manifesto["arvore"] if a["caminho"].startswith(PASTAS_DA_ATUALIZACAO)
+            and (nvidia or not a["caminho"].startswith(PASTA_NVIDIA))]
+
+
+def _soma(caminho):
     h = hashlib.sha256()
     with open(caminho, "rb") as f:
         for bloco in iter(lambda: f.read(4 * 1024 * 1024), b""):
             h.update(bloco)
-    return h.hexdigest()
+    return h
+
+
+def _sha256_arquivo(caminho):
+    return _soma(caminho).hexdigest()
 
 
 def _baixar_arquivo(url, destino, tamanho, sha, progresso, feito_antes, total):
-    """Baixa com retomada (.parte) e confere o SHA-256. progresso(bytes_feitos_no_total)."""
+    """Baixa com retomada (.parte) e confere o SHA-256 enquanto grava: não relê o arquivo no fim.
+    O que já estava no disco é lido uma vez, para entrar na soma. progresso(bytes_feitos_no_total)."""
     destino = Path(destino)
     parte = destino.with_name(destino.name + ".parte")
     marca = destino.with_name(destino.name + ".conferido")
@@ -180,15 +202,18 @@ def _baixar_arquivo(url, destino, tamanho, sha, progresso, feito_antes, total):
             parte.unlink()
             inicio = 0
         try:
+            soma = _soma(parte) if inicio else hashlib.sha256()
             if inicio < tamanho:
                 with _abrir(url, inicio) as r:
                     if inicio and r.status != 206:      # servidor ignorou o Range: começa de novo
                         inicio = 0
+                        soma = hashlib.sha256()
                     with open(parte, "ab" if inicio else "wb") as f:
                         feito = inicio
                         ultimo = 0.0
                         for bloco in iter(lambda: r.read(1024 * 1024), b""):
                             f.write(bloco)
+                            soma.update(bloco)
                             feito += len(bloco)
                             if feito > tamanho:
                                 raise ErroOta(f"{destino.name}: maior que o esperado.")
@@ -199,7 +224,7 @@ def _baixar_arquivo(url, destino, tamanho, sha, progresso, feito_antes, total):
                 parte.write_bytes(b"")
             if parte.stat().st_size != tamanho:
                 raise ErroOta(f"{destino.name}: download incompleto.")
-            if _sha256_arquivo(parte) != sha:
+            if soma.hexdigest() != sha:
                 parte.unlink()
                 # Uma retomada pode ter herdado bytes ruins. Recomeçar só uma vez.
                 if not repetiu_hash and tentativa < 4:
@@ -240,7 +265,8 @@ def baixar_versao(entrada, destino, trabalho, progresso=lambda feito, total, tex
     nomes = {a["caminho"] for a in arqs}
     if len(nomes) != len(arqs) or any(n.endswith((".parte", ".conferido")) for n in nomes):
         raise ErroOta("Caminhos repetidos ou reservados no manifesto.")
-    permitidos = {n + suf for n in nomes for suf in ("", ".parte", ".conferido")}
+    # inclui o driver NVIDIA que uma versão anterior do Gurim Update possa ter começado a baixar
+    permitidos = {a["caminho"] + suf for a in arquivos_da_atualizacao(m, nvidia=True) for suf in ("", ".parte", ".conferido")}
     if arvore.is_symlink():
         raise ErroOta("A árvore OTA não pode ser um link.")
     for item in arvore.rglob("*"):

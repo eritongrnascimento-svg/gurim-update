@@ -37,7 +37,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSAO = "1.6.0"
+VERSAO = "1.6.1"
 # Instalado (.deb ou Gurim OS): tudo em /usr. Portátil (AppImage ou executável): tudo ao lado deste arquivo,
 # em <pasta>/usr; as partes que rodam como root vão para ~/.cache, porque o root não lê dentro do AppImage.
 RAIZ_APP = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -67,7 +67,7 @@ LISTA, AJUDANTE, ATUALIZAR_SISTEMA, AJUDANTE_FONTES, AJUDANTE_DRIVERS, _AJUDANTE
     AJUDANTE_SNAPSHOTS = _ajudantes()
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # Etapas do gurim-atualizar-sistema ("==> texto") e onde a barra fica em cada uma.
-# A cópia (rsync) anda de 12% a 70% pela porcentagem que o próprio rsync mostra.
+# A cópia anda de 12% a 70% pelas linhas "@@COPIANDO n".
 # (começo da linha "==> " do gurim-atualizar-sistema, fração da barra, nome na página inicial)
 ETAPAS_ISO = [("Abrindo a ISO", 0.02, "Abrir a ISO nova"), ("Gurim OS instalado", 0.06, "Conferir as versões"),
               ("Guardando suas", 0.09, "Guardar suas configurações"),
@@ -1959,7 +1959,15 @@ def janela():
                         rotulo_ = (txt[0] if txt else "Baixando") + f"  ({float(f_) * 100:.0f}%)"
                         GLib.idle_add(self.sis_copia, frac, rotulo_)
                         continue   # andamento do download: só a barra, não enche o registro
-                    m = re.search(r"(\d{1,3})%", linha)
+                    if linha.startswith("@@COPIANDO "):
+                        pct = linha.split()[1]
+                        if pct.isdigit():
+                            frac = 0.12 + 0.58 * min(100, int(pct)) / 100
+                            if getattr(self, "sis_ota", False):
+                                frac = FATIA_DOWNLOAD + frac * (1 - FATIA_DOWNLOAD)
+                            GLib.idle_add(self.sis_copia, frac, f"Copiando o sistema novo: {pct}%")
+                        continue
+                    m = re.search(r"(\d{1,3})%", linha)     # atualizador de antes da 1.6.1
                     if copiando and m and re.match(r"^\s*[\d,.]+B?\s", linha):
                         frac = 0.12 + 0.58 * min(100, int(m.group(1))) / 100
                         if getattr(self, "sis_ota", False):

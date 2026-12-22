@@ -1,3 +1,15 @@
+gurim-update (1.6.1) stable; urgency=medium
+
+  * Copy the new system with unsquashfs (all cores) on Btrfs and EXT4, with
+    rsync as fallback.
+  * Reinstall the user's packages in a single transaction; find the ones that
+    do not fit by simulation.
+  * Skip the NVIDIA driver download on computers without an NVIDIA card.
+  * Check SHA-256 while downloading; keep progress lines out of the log.
+  * Report how long each step takes.
+
+ -- Gurim OS <contato@gurimos.cloud>  Tue, 22 Dec 2026 15:30:00 -0300
+
 gurim-update (1.6.0) stable; urgency=medium
 
   * Diagnose failed upgrades, apply the safe repairs and retry; explain the

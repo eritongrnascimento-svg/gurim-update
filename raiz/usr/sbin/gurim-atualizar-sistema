@@ -41,7 +41,14 @@ ISO="" ALVO="" ACAO=atualizar SIM=0 FORCAR=0 INTERFACE=0 OTA="" ESPERAR="" PONTO
 
 # ------------------------------------------------------------------ utilidades
 cor() { printf '\e[%sm%s\e[0m\n' "$1" "$2"; }
-passo() { cor '1;34' "==> $*"; }
+ETAPA="" ETAPA_T=0 INICIO=0   # SECONDS no começo da etapa e da operação
+duracao() { if (($1 < 60)); then echo "$1 s"; else echo "$(($1 / 60)) min $(($1 % 60)) s"; fi; }
+fim_etapa() {
+    local t=$((SECONDS - ETAPA_T))
+    if [[ -n $ETAPA ]] && ((t > 0)); then echo "    levou $(duracao "$t")"; fi
+    ETAPA="" ETAPA_T=$SECONDS
+}
+passo() { fim_etapa; ETAPA=$*; cor '1;34' "==> $*"; }
 ok()    { cor '1;32' " ✓  $*"; }
 aviso() { cor '1;33' " !  $*"; }
 EM_TROCA=""   # nome do sistema antigo guardado, enquanto a troca pode ser desfeita
@@ -104,11 +111,13 @@ while read -r m; do umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null || tru
 done < <(findmnt -rn -o TARGET | grep "^$BASE/" | tac || true)
 # Se a janela do Gurim Update fechar, a troca segue até o fim: parar no meio seria pior
 trap '' HUP; trap : PIPE
+# O andamento (porcentagens) vai só para a tela, por aqui: no registro eram dezenas de MB
+exec 8>&1
 exec > >(trap '' PIPE; exec tee -a --output-error=warn "$LOG") 2>&1
 # Sem suspender nem desligar no meio. Acaba sozinho quando este processo termina.
 command -v systemd-inhibit >/dev/null && ! ao_vivo &&
     { systemd-inhibit --what=sleep:shutdown:idle --mode=block --who="Gurim Update" --why="Trocando a versão do sistema" \
-        tail --pid=$$ -f /dev/null </dev/null >/dev/null 2>&1 9>&- & }
+        tail --pid=$$ -f /dev/null </dev/null >/dev/null 2>&1 9>&- 8>&- & }
 echo "---- $(date -Is) gurim-atualizar-sistema $ACAO"
 
 MONTADOS=()
@@ -133,9 +142,10 @@ versao_de() {  # versao_de RAIZ -> "0.3-alfa"
     echo "${v:-?}"
 }
 eh_gurim() { grep -qs '^ID=gurim' "$1/usr/lib/os-release"; }
+descontar() { ETAPA_T=$((ETAPA_T + SECONDS - $1)); INICIO=$((INICIO + SECONDS - $1)); }   # tempo esperando a pessoa
 confirmar() {
     ((SIM)) && return 0
-    local r
+    local r t=$SECONDS
     if ((INTERFACE)); then
         echo "@@PERGUNTA $1"   # \n no texto vira linha nova na janela
         read -r r || r=""
@@ -143,6 +153,7 @@ confirmar() {
         printf '%b\n' "$1"
         read -r -p "Digite SIM para continuar: " r
     fi
+    descontar "$t"
     [[ ${r^^} == SIM ]] || erro "cancelado (nada foi alterado)"
 }
 
@@ -158,13 +169,49 @@ conferir_computador() {
 }
 gb() { awk -v m="$1" 'BEGIN { printf "%.1f GB", m / 1024 }' | tr . ,; }
 
+# ------------------------------------------------------------------ cópia do sistema novo
+# Lê o andamento do rsync ou do unsquashfs e manda para a tela uma linha por ponto percentual. Se a janela
+# fechar, continua lendo até o fim: a cópia não pode parar por isso.
+mostrar_copia() {  # mostrar_copia SEPARADOR
+    trap '' PIPE
+    local l u=""
+    while IFS= read -r -d "$1" l || [[ -n $l ]]; do
+        [[ $l =~ (^|[[:space:]])([0-9]{1,3})(%|$) ]] || continue
+        [[ ${BASH_REMATCH[2]} != "$u" ]] || continue
+        u=${BASH_REMATCH[2]}
+        if ((INTERFACE)); then echo "@@COPIANDO $u"; else printf '\r    %s%% ' "$u"; fi >&8 2>/dev/null || true
+    done
+    ((INTERFACE)) || printf '\r         \r' >&8 2>/dev/null || true
+}
+copiar_rsync() { rsync -aHAX --info=progress2 --no-inc-recursive "$@" | mostrar_copia $'\r'; }
+# O unsquashfs usa todos os núcleos; o rsync lê a imagem um arquivo por vez (na VM: 76 s contra 1.787 s, com
+# árvores iguais). Só serve para pasta nova: ele não apaga o que sobrou. Se falhar, o rsync completa e corrige.
+copiar_sistema() {  # copiar_sistema NOVO [CAMINHO que não vem...]
+    local n=$1 p fora=() ex=(); shift
+    for p in "$@"; do
+        caminho_valido "$p" || erro "caminho inválido na lista de exclusão: '$p'"
+        ex+=(--exclude="/$p")
+    done
+    (($# == 0)) || fora=(-no-wildcards -excludes)
+    if command -v unsquashfs >/dev/null; then
+        # prioridade baixa: a pessoa pode estar usando o computador. Se este programa morrer, ele morre junto
+        if nice -n 10 setpriv --pdeathsig KILL unsquashfs -strict-errors -quiet -percentage -f "${fora[@]}" -d "$n" \
+                "$MIDIA/casper/filesystem.squashfs" "$@" | mostrar_copia $'\n'; then
+            return 0
+        fi
+        aviso "a cópia rápida não terminou; continuando pelo modo mais lento, que confere arquivo por arquivo"
+    fi
+    copiar_rsync "${ex[@]}" "$SQ/" "$n/"
+}
+
 # ------------------------------------------------------------------ onde está o sistema instalado
 # Define: DEV (partição), FS (btrfs|ext4|xfs) e, no modo Btrfs, TOPO montado
 perguntar() {  # como confirmar, mas um "não" só pula esta parte
     ((SIM)) && return 0
-    local r
+    local r t=$SECONDS
     if ((INTERFACE)); then echo "@@PERGUNTA $1"; read -r r || r=""
     else read -r -p "$1 Digite SIM para aceitar: " r; fi
+    descontar "$t"
     [[ ${r^^} == SIM ]]
 }
 achar_alvo() {
@@ -573,6 +620,51 @@ instalar_um() {  # instalar_um RAIZ PACOTE: do repositório; se não houver, pel
     echo "instalando $p pelo arquivo guardado ($(basename "$d"))"
     no_sistema "$r" apt-get install -y -q --no-remove "$d" < /dev/null > /dev/null 2>&1
 }
+instalado_em() { no_sistema "$1" dpkg-query -W -f='${Status}\n' "$2" 2>/dev/null | grep -x 'install ok installed' >/dev/null; }
+simular_instalacao() { local r=$1; shift; no_sistema "$r" apt-get -s -q install --no-remove "$@" </dev/null >/dev/null 2>&1; }
+# Junta em CABEM os pacotes que entram numa instalação só. Um que não entra (sumiu do repositório, pede para remover
+# outro) é achado dividindo a lista ao meio, com simulações: não obriga mais a instalar todos um a um.
+declare -A ARQUIVO_DE=()   # pacote -> .deb guardado, para o que não está em repositório
+CABEM=() FALTOU=()
+argumentos() { local p; ARGS=(); for p in "$@"; do ARGS+=("${ARQUIVO_DE[$p]:-$p}"); done; }
+separar() {  # separar RAIZ PACOTES...
+    local r=$1 m; shift
+    argumentos "${CABEM[@]}" "$@"
+    if simular_instalacao "$r" "${ARGS[@]}"; then CABEM+=("$@"); return 0; fi
+    (($# > 1)) || return 0
+    m=$(($# / 2))
+    separar "$r" "${@:1:m}"
+    separar "$r" "${@:m+1}"
+}
+instalar_conjunto() {  # instalar_conjunto RAIZ PACOTES...: o que não entrou fica em FALTOU
+    local r=$1 p d vao=() saida; shift
+    CABEM=() FALTOU=() ARQUIVO_DE=()
+    for p in "$@"; do
+        instalado_em "$r" "$p" && continue
+        if sem_repositorio "$r" "$p"; then
+            d=$(deb_guardado "$r" "$p") || continue
+            ARQUIVO_DE[$p]=$d
+        fi
+        vao+=("$p")
+    done
+    # com o apt do sistema já quebrado nenhuma simulação passa: não adianta dividir a lista
+    if ((${#vao[@]})) && simular_instalacao "$r"; then separar "$r" "${vao[@]}"; fi
+    if ((${#CABEM[@]})); then
+        echo "instalando ${#CABEM[@]} de $# de uma vez"
+        argumentos "${CABEM[@]}"
+        saida=$(mktemp "$BASE/apt.XXXXXX")
+        if ! no_sistema "$r" apt-get install -y -q --no-remove -o Acquire::Retries=3 "${ARGS[@]}" </dev/null >"$saida" 2>&1; then
+            grep -aE '^(E|W|Err|dpkg):' "$saida" | tail -n 20 || true
+            aviso "a instalação em conjunto parou; terminando um por um"
+            no_sistema "$r" dpkg --configure -a </dev/null >/dev/null 2>&1 || true
+        fi
+        rm -f "$saida"
+    fi
+    for p in "$@"; do
+        instalado_em "$r" "$p" || instalar_um "$r" "$p" || FALTOU+=("$p")
+    done
+    return 0
+}
 reinstalar_seus() {  # reinstalar_seus RAIZ LISTA...
     local r=$1; shift
     (($#)) || return 0
@@ -589,15 +681,15 @@ reinstalar_seus() {  # reinstalar_seus RAIZ LISTA...
             aviso "sem a lista de pacotes (sem internet?). Depois, no Gurim Update: Versão do sistema → Reinstalar o que faltou"
             return 0
         fi
-    elif ! chroot "$r" apt-get install -y -q --no-remove "$@" >/dev/null 2>&1; then
-        for p in "$@"; do instalar_um "$r" "$p" || faltou+=("$p"); done
-        if ((${#faltou[@]})); then
-            echo "${faltou[*]}" > "$r/var/lib/gurim/pacotes-para-reinstalar"
-            aviso "não voltaram (não estão nos repositórios e não deu para refazer o .deb): ${faltou[*]}"
+    else
+        instalar_conjunto "$r" "$@"
+        if ((${#FALTOU[@]})); then
+            echo "${FALTOU[*]}" > "$r/var/lib/gurim/pacotes-para-reinstalar"
+            aviso "não voltaram (não estão nos repositórios e não deu para refazer o .deb): ${FALTOU[*]}"
             return 0
         fi
     fi
-    rm -rf "$r/var/lib/gurim/pacotes-para-reinstalar" "${r%/}/$GUARDADOS"
+    rm -rf "$r/var/lib/gurim/pacotes-para-reinstalar" "${r%/}/${GUARDADOS:?}"
     ok "pacotes reinstalados"
 }
 
@@ -735,7 +827,7 @@ atualizar_btrfs() {
 
     btrfs subvolume create "$novo" >/dev/null || erro "não consegui criar o subvolume de trabalho; a versão anterior continua ativa"
     passo "Copiando o sistema novo (alguns minutos)"
-    rsync -aHAX --info=progress2 --no-inc-recursive "$SQ/" "$novo/"
+    copiar_sistema "$novo"
     # Não trocar para uma árvore incompleta: confere metadados essenciais e falhas de leitura/escrita.
     [[ -s $novo/usr/lib/os-release && -s $novo/usr/lib/systemd/systemd && -s $novo/etc/fstab ]] ||
         erro "a cópia nova está incompleta; o sistema em uso foi mantido"
@@ -1142,10 +1234,12 @@ atualizar_ext4() {
             rm -rf --one-file-system -- /.gurim-ext4
         fi' EXIT
     passo "Copiando o sistema novo em EXT4, ao lado da instalação atual"
-    local excluir=()
     # Flatpak, contêineres e VMs não são copiados: o initramfs muda as pastas de lugar na troca
-    for d in "${grandes[@]}"; do excluir+=(--exclude="/$d"); done
-    rsync -aHAX --info=progress2 --no-inc-recursive "${excluir[@]}" '--exclude=/home/*' '--exclude=/root/*' '--exclude=/srv/*' "$SQ/" "$novo/"
+    copiar_sistema "$novo" "${grandes[@]}"
+    # /home, /root e /srv são os que já estão no disco: aqui ficam só as pastas vazias
+    for d in home root srv; do
+        [[ ! -d $novo/$d || -L $novo/$d ]] || find "${novo:?}/$d" -xdev -mindepth 1 -delete
+    done
     chmod 755 "$novo"
     # Esses diretórios permanecem na raiz. Não duplicar dados do usuário ou do servidor.
     local manter=()
@@ -1239,7 +1333,7 @@ voltar_ext4() {  # voltar_ext4 PASTA [copiar]
                 rm -rf --one-file-system -- /.gurim-ext4
             fi' EXIT
         passo "Copiando o snapshot (alguns minutos)"
-        rsync -aHAX --numeric-ids --info=progress2 --no-inc-recursive "$ant/" "$n/"
+        copiar_rsync --numeric-ids "$ant/" "$n/"
         chmod 700 "$n"
     else
         mv -T "$ant" "$n"
@@ -1351,7 +1445,7 @@ atualizar_no_lugar() {
     passo "Copiando o sistema novo (alguns minutos)"
     # dados seus que o sistema novo não tem (bancos, sites, cron, pastas na raiz) nem saem do lugar
     while IFS= read -r c; do ex+=(--exclude="/$c"); done < <(so_do_antigo "$r" "$SQ")
-    rsync -aHAX --delete --info=progress2 --no-inc-recursive "${ex[@]}" "$SQ/" "$r/"
+    copiar_rsync --delete "${ex[@]}" "$SQ/" "$r/"
 
     # trazer_o_que_e_seu espera a árvore antiga: monta uma visão com o guardado
     cp -a "$guardado/." "$visao/"
@@ -1413,7 +1507,7 @@ debs_do_sistema_anterior() {  # debs_do_sistema_anterior PACOTES...
 reinstalar_pendentes() {
     local arq=/var/lib/gurim/pacotes-para-reinstalar p
     [[ -s $arq ]] || { ok "nada para reinstalar"; return 0; }
-    local lista=() faltou=()
+    local lista=() pedir=()
     read -r -a lista < "$arq"
     passo "Atualizando a lista de pacotes"
     apt-get update -q 2>&1 | grep -E '^(E|W|Err):' || true
@@ -1421,17 +1515,17 @@ reinstalar_pendentes() {
     for p in "${lista[@]}"; do sem_repositorio / "$p" && fora+=("$p"); done
     debs_do_sistema_anterior "${fora[@]}"
     passo "Reinstalando ${#lista[@]} pacote(s)"
-    for p in "${lista[@]}"; do   # um por vez: um pacote que sumiu do repositório não segura os outros
+    for p in "${lista[@]}"; do
         [[ $p != timeshift && $p != timeshift:* ]] || continue
-        if dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'ok installed'; then continue; fi
-        echo "instalando $p"
-        instalar_um / "$p" || faltou+=("$p")
+        pedir+=("$p")
     done
-    if ((${#faltou[@]})); then
-        echo "${faltou[*]}" > "$arq"
-        aviso "não consegui instalar (não estão nos repositórios nem na cópia do sistema anterior; sem internet?): ${faltou[*]}"
+    FALTOU=()
+    ((${#pedir[@]} == 0)) || instalar_conjunto / "${pedir[@]}"
+    if ((${#FALTOU[@]})); then
+        echo "${FALTOU[*]}" > "$arq"
+        aviso "não consegui instalar (não estão nos repositórios nem na cópia do sistema anterior; sem internet?): ${FALTOU[*]}"
     else
-        rm -rf "$arq" "/$GUARDADOS"
+        rm -rf "$arq" "/${GUARDADOS:?}"
     fi
     ok "reinstalação concluída"
 }
@@ -1527,6 +1621,7 @@ if [[ -n $OTA ]]; then
     while IFS= read -r linha; do
         case $linha in
             "@@MIDIA "*|"@@ISO "*) resultado=$linha ;;
+            "@@BAIXANDO "*) echo "$linha" >&8 2>/dev/null || true ;;
             *) echo "$linha" ;;
         esac
     done < <("${baixar[@]}" 2>&1; echo "@@FIM $?")
@@ -1571,3 +1666,5 @@ fi
 listar_snapshots
 # Deu certo: o que foi baixado do servidor não precisa mais ficar (~4,5 GB)
 if [[ -n $OTA ]]; then rm -rf /var/cache/gurim-ota/*; ok "arquivos baixados apagados"; fi
+fim_etapa
+echo "    Tempo total: $(duracao $((SECONDS - INICIO)))"
