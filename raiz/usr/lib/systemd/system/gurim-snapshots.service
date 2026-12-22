@@ -1,0 +1,15 @@
+[Unit]
+Description=Gurim Update: lista os snapshots do sistema
+After=local-fs.target
+ConditionKernelCommandLine=!boot=casper
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/gurim-update-snapshots indice
+Nice=10
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

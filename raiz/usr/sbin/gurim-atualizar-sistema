@@ -13,7 +13,11 @@
 #   gurim-atualizar-sistema                       (no pendrive do Gurim) usa a própria mídia
 #   gurim-atualizar-sistema --alvo /dev/sdXN      escolhe a partição (só no pendrive)
 #   gurim-atualizar-sistema --desfazer            volta ao sistema de antes (Btrfs e EXT4)
+#   gurim-atualizar-sistema --pontos              mostra os snapshots e as cópias que dá para restaurar
+#   gurim-atualizar-sistema --restaurar ID        volta o sistema para um deles; o atual fica guardado
 #   gurim-atualizar-sistema --limpar              apaga as cópias antigas ou cancela a troca preparada (Btrfs e EXT4)
+#   gurim-atualizar-sistema --resgatar            traz da versão anterior guardada as configurações, os dados e
+#                                                 os programas que uma atualização antiga deixou para trás
 #   gurim-atualizar-sistema --reinstalar          instala os pacotes que a atualização não conseguiu trazer
 #   opções: --sim (não perguntar)  --forcar (aceita mesma versão ou mais antiga)
 #           --interface (usado pelo Gurim Update: perguntas viram linhas "@@PERGUNTA texto"
@@ -33,7 +37,7 @@ export LC_ALL=C.UTF-8 DEBIAN_FRONTEND=noninteractive
 BASE=/run/gurim-atualizar
 ISO_MNT=$BASE/iso SQ=$BASE/sq TOPO=$BASE/topo RAIZ=$BASE/raiz FERR=$BASE/ferramentas
 LOG=/var/log/gurim-atualizar.log
-ISO="" ALVO="" ACAO=atualizar SIM=0 FORCAR=0 INTERFACE=0 OTA="" ESPERAR=""
+ISO="" ALVO="" ACAO=atualizar SIM=0 FORCAR=0 INTERFACE=0 OTA="" ESPERAR="" PONTO=""
 
 # ------------------------------------------------------------------ utilidades
 cor() { printf '\e[%sm%s\e[0m\n' "$1" "$2"; }
@@ -55,12 +59,18 @@ while (($#)); do
         --ota) OTA=${2:?}; [[ $OTA == recente || $OTA == estavel ]] || erro "--ota: use recente ou estavel"; shift ;;
         --esperar) ESPERAR=${2:?}; shift ;;
         --desfazer) ACAO=desfazer ;;
+        --pontos) ACAO=pontos ;;
+        --restaurar) ACAO=restaurar; PONTO=${2:?informe o ID (veja --pontos)}
+            [[ $PONTO =~ ^([0-9]{8}-[0-9]{6}|@(antes|desfeito)-[A-Za-z0-9.+~-]+|\.gurim-anterior-[0-9]+)$ ]] ||
+                erro "snapshot inválido: $PONTO"
+            shift ;;
         --limpar) ACAO=limpar ;;
         --reinstalar) ACAO=reinstalar ;;
+        --resgatar) ACAO=resgatar ;;
         --sim) SIM=1 ;;
         --forcar) FORCAR=1 ;;
         --interface) INTERFACE=1 ;;
-        -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) erro "opção desconhecida: $1 (veja --help)" ;;
     esac
     shift
@@ -76,14 +86,29 @@ if ((EUID != 0)); then
     fi
     args=(); [[ -n $ISO ]] && args+=(--iso "$ISO"); [[ -n $ALVO ]] && args+=(--alvo "$ALVO")
     [[ -n $OTA ]] && args+=(--ota "$OTA"); [[ -n $ESPERAR ]] && args+=(--esperar "$ESPERAR")
-    [[ $ACAO != atualizar ]] && args+=("--$ACAO"); ((FORCAR)) && args+=(--forcar); ((SIM)) && args+=(--sim); ((INTERFACE)) && args+=(--interface)
+    [[ $ACAO != atualizar ]] && args+=("--$ACAO"); [[ -n $PONTO ]] && args+=("$PONTO"); ((FORCAR)) && args+=(--forcar); ((SIM)) && args+=(--sim); ((INTERFACE)) && args+=(--interface)
     if ao_vivo; then exec sudo "$0" "${args[@]}"; else exec pkexec "$0" "${args[@]}"; fi
 fi
 
-mkdir -p "$BASE" "$(dirname "$LOG")"
+mkdir -p "$BASE" || { echo "ERRO: não consegui preparar $BASE" >&2; exit 1; }
+# /var/log pode ter virado somente leitura por erro do sistema de arquivos. Preserve o diagnóstico
+# em /run nesse caso, em vez de falhar antes de iniciar o registro da operação.
+if ! mkdir -p "$(dirname "$LOG")" 2>/dev/null || ! ( : >>"$LOG" ) 2>/dev/null; then
+    LOG="$BASE/gurim-atualizar.log"
+fi
 exec 9>"$BASE/operacao.lock"
 flock -n 9 || erro "já há uma atualização de sistema em andamento"
-exec > >(tee -a "$LOG") 2>&1
+# Uma execução anterior que morreu no meio (falta de memória, processo encerrado) deixa montagens aqui, e a nova
+# tentativa falharia até reiniciar. Com a trava na mão, ninguém mais as usa.
+while read -r m; do umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null || true
+done < <(findmnt -rn -o TARGET | grep "^$BASE/" | tac || true)
+# Se a janela do Gurim Update fechar, a troca segue até o fim: parar no meio seria pior
+trap '' HUP; trap : PIPE
+exec > >(trap '' PIPE; exec tee -a --output-error=warn "$LOG") 2>&1
+# Sem suspender nem desligar no meio. Acaba sozinho quando este processo termina.
+command -v systemd-inhibit >/dev/null && ! ao_vivo &&
+    { systemd-inhibit --what=sleep:shutdown:idle --mode=block --who="Gurim Update" --why="Trocando a versão do sistema" \
+        tail --pid=$$ -f /dev/null </dev/null >/dev/null 2>&1 9>&- & }
 echo "---- $(date -Is) gurim-atualizar-sistema $ACAO"
 
 MONTADOS=()
@@ -112,26 +137,54 @@ confirmar() {
     ((SIM)) && return 0
     local r
     if ((INTERFACE)); then
-        echo "@@PERGUNTA $1"
+        echo "@@PERGUNTA $1"   # \n no texto vira linha nova na janela
         read -r r || r=""
     else
-        read -r -p "$1 Digite SIM para continuar: " r
+        printf '%b\n' "$1"
+        read -r -p "Digite SIM para continuar: " r
     fi
     [[ ${r^^} == SIM ]] || erro "cancelado (nada foi alterado)"
 }
 
+# Discos e permissões antes de baixar ou mudar qualquer coisa (gurim_saude.py)
+conferir_computador() {
+    local s d codigo=0
+    d=$(dirname "$(dirname "$(readlink -f "$0")")")
+    for s in "$d"/lib/{gurim-update,gurim}/gurim_saude.py; do [[ -f $s ]] && break; done
+    [[ -f $s ]] || return 0
+    passo "Conferindo o disco e as permissões"
+    python3 -I "$s" antes </dev/null || codigo=$?
+    [[ $codigo != 5 ]] || erro "o computador ainda não está pronto para trocar de versão. Nada foi alterado."
+}
+gb() { awk -v m="$1" 'BEGIN { printf "%.1f GB", m / 1024 }' | tr . ,; }
+
 # ------------------------------------------------------------------ onde está o sistema instalado
 # Define: DEV (partição), FS (btrfs|ext4|xfs) e, no modo Btrfs, TOPO montado
+perguntar() {  # como confirmar, mas um "não" só pula esta parte
+    ((SIM)) && return 0
+    local r
+    if ((INTERFACE)); then echo "@@PERGUNTA $1"; read -r r || r=""
+    else read -r -p "$1 Digite SIM para aceitar: " r; fi
+    [[ ${r^^} == SIM ]]
+}
 achar_alvo() {
     if ! ao_vivo; then
         FS=$(findmnt -n -o FSTYPE /)
         DEV=$(findmnt -n -o SOURCE / | sed 's/\[.*//')
+        ROOT_OPTS=$(findmnt -n -o OPTIONS /) || erro "não consegui consultar as opções de montagem da raiz"
+        [[ ",$ROOT_OPTS," == *,rw,* ]] || erro "a raiz está somente leitura. A atualização foi interrompida antes de copiar ou trocar o sistema. Veja $LOG e verifique o sistema de arquivos."
         # ext4 com o sistema em uso: o novo é montado ao lado e a troca fica para o próximo boot
         [[ $FS == ext4 ]] && return
         [[ $FS == btrfs ]] || erro "o sistema está em $FS: com ele em uso só dá para atualizar pelo pendrive.
     Grave a ISO nova num pendrive, inicie por ele e abra “Atualizar o Gurim OS instalado”."
         [[ $(findmnt -n -o FSROOT /) == /@ ]] || erro "a raiz não está no subvolume @ (layout do instalador do Gurim)"
-        montar -o subvolid=5 "$DEV" "$TOPO"
+        if ! mountpoint -q "$TOPO"; then
+            montar -o subvolid=5 "$DEV" "$TOPO" || erro "não consegui montar o topo Btrfs de $DEV. Nenhuma cópia ou troca foi iniciada; veja $LOG e as mensagens do kernel."
+        fi
+        [[ $(findmnt -n -o FSTYPE -T "$TOPO") == btrfs ]] || erro "$TOPO não está montado no Btrfs esperado"
+        [[ $(findmnt -n -o SOURCE -T "$TOPO" | sed 's/\[.*//') == "$DEV" ]] || erro "$TOPO está montado a partir de outro dispositivo"
+        [[ $(findmnt -n -o FSROOT -T "$TOPO") == / ]] || erro "$TOPO não aponta para o subvolume de nível superior do Btrfs"
+        [[ -d $TOPO/@ && -f $TOPO/@/usr/lib/os-release ]] || erro "não achei uma raiz Gurim válida no subvolume @"
         return
     fi
     local candidatos=() d t
@@ -232,20 +285,36 @@ COMPLETAR=(
     etc/docker etc/libvirt etc/ssh var/log var/lib/systemd/linger
 )
 
+# Copiando do sistema em uso (EXT4), outro disco montado dentro da pasta não vem junto. No Btrfs a origem é o
+# subvolume, onde os outros discos não aparecem, e os subvolumes dentro dele têm de vir.
+um_disco() { [[ $1 != / ]] || echo -x; }
 caminho_valido() { [[ -n $1 && $1 != /* && $1 != *..* ]]; }
 copiar_inteiro() {  # copiar_inteiro DE PARA CAMINHO
     caminho_valido "$3" || erro "caminho inválido na lista de preservação: '$3'"
     local de=$1/$3 para=$2/$3
     [[ -e $de || -L $de ]] || return 0
+    # Não atravessar uma montagem de disco secundário ao preservar uma pasta do sistema.
+    # O conteúdo continua no disco original; a nova raiz mantém o ponto de montagem vindo da ISO/fstab.
+    # /home é tratado pelo módulo de preservação e não passa por esta rotina.
+    local alvo="/${3#/}" montagem dispositivo_raiz dispositivo_montado
+    montagem=$(findmnt -rn -o TARGET --mountpoint "$alvo" 2>/dev/null | head -1 || true)
+    if [[ -n $montagem ]]; then
+        dispositivo_raiz=$(findmnt -rn -o SOURCE / 2>/dev/null | sed 's/\[.*//' || true)
+        dispositivo_montado=$(findmnt -rn -o SOURCE --mountpoint "$alvo" 2>/dev/null | head -1 | sed 's/\[.*//' || true)
+        if [[ -n $dispositivo_montado && $dispositivo_montado != "$dispositivo_raiz" ]]; then
+            aviso "ignorando disco secundário montado em $alvo ($dispositivo_montado); os dados permanecem nesse disco"
+            return 0
+        fi
+    fi
     rm -rf "$para"; mkdir -p "$(dirname "$para")"
-    cp -a --reflink=auto "$de" "$para"
+    cp -a $(um_disco "$1") --reflink=auto "$de" "$para"
 }
 completar() {  # completar DE PARA CAMINHO
     caminho_valido "$3" || erro "caminho inválido na lista de preservação: '$3'"
     local de=$1/$3 para=$2/$3
     [[ -d $de ]] || return 0
     mkdir -p "$para"
-    cp -a -n --reflink=auto "$de/." "$para/" 2>/dev/null || true
+    cp -a -n $(um_disco "$1") --reflink=auto "$de/." "$para/" 2>/dev/null || true
 }
 
 # Contas: as do sistema novo (usuários de serviço novos) + as suas, com as suas senhas
@@ -345,6 +414,45 @@ grub_do_sistema_antigo() {  # grub_do_sistema_antigo VELHO NOVO
     return 0
 }
 
+# ---- Configurações: nada do que é seu se perde (gurim_preservar.py compara com o original da versão antiga)
+PRESERVAR=""
+for PRESERVAR in "$(dirname "$(dirname "$(readlink -f "$0")")")"/lib/{gurim-update,gurim}/gurim_preservar.py; do
+    [[ -f $PRESERVAR ]] && break
+done
+ORIGINAIS=$(dirname "$(dirname "$(readlink -f "$0")")")/share/gurim/update/originais
+base_de() {  # base_de RAIZ -> lista dos arquivos originais de /etc da versão instalada em RAIZ (ou nada)
+    local f v
+    v=$(versao_de "$1")
+    for f in "$1/var/lib/gurim/originais-$v.gz" "$1/usr/share/gurim/update/originais-desta-versao.gz" "$ORIGINAIS/$v.gz"; do
+        [[ -s $f ]] && { echo "$f"; return 0; }
+    done
+    return 0
+}
+preservar() {  # preservar VELHO NOVO [opções]: o resto das suas configurações e dados
+    local v=$1 n=$2 b c; shift 2
+    local op=(--base-velha "$(base_de "$v")")
+    for c in "${TRAZER[@]}" "${EXT4_GRANDES[@]}"; do op+=(--pular "$c"); done
+    python3 -I "$PRESERVAR" trazer "$v" "$n" "${op[@]}" "$@" | sed '/^@@TOTAL/d'
+}
+# Os pacotes reinstalados encontram as suas configurações no lugar: ficam as suas, sem perguntar
+manter_configuracoes() {  # manter_configuracoes RAIZ
+    mkdir -p "$1/etc/dpkg/dpkg.cfg.d"
+    printf 'force-confdef\nforce-confold\n' > "$1/etc/dpkg/dpkg.cfg.d/zz-gurim-troca"
+    export UCF_FORCE_CONFFOLD=1
+}
+configuracoes_prontas() {  # configuracoes_prontas RAIZ
+    local v; v=$(versao_de "$SQ")
+    rm -f "$1/etc/dpkg/dpkg.cfg.d/zz-gurim-troca"
+    # certificados que você acrescentou entram na lista do sistema novo
+    if [[ -n $(find "$1/usr/local/share/ca-certificates" -name '*.crt' 2>/dev/null | head -1) ]]; then
+        chroot "$1" update-ca-certificates >/dev/null 2>&1 || aviso "confira os certificados: sudo update-ca-certificates"
+    fi
+    # a próxima troca de versão compara com isto
+    rm -f "$1"/var/lib/gurim/originais-*.gz
+    python3 -I "$PRESERVAR" base "$SQ" "$1/var/lib/gurim/originais-$v.gz" || aviso "não guardei a lista de originais"
+    touch "$1/var/lib/gurim/configuracoes-preservadas"
+}
+
 # O que você escolheu na aba Kernels do Gurim Update (menu do GRUB, suspensão, limpeza automática)
 escolhas_do_gurim_update() {  # escolhas_do_gurim_update VELHO NOVO
     local v=$1 n=$2 f
@@ -361,8 +469,8 @@ escolhas_do_gurim_update() {  # escolhas_do_gurim_update VELHO NOVO
     return 0
 }
 
-trazer_o_que_e_seu() {  # trazer_o_que_e_seu VELHO NOVO
-    local v=$1 n=$2 c f
+trazer_o_que_e_seu() {  # trazer_o_que_e_seu VELHO NOVO [opções do preservar]
+    local v=$1 n=$2 c f; shift 2
     passo "Trazendo suas contas, configurações e dados do sistema antigo"
     mesclar_contas "$v" "$n"
     for c in "${TRAZER[@]}"; do copiar_inteiro "$v" "$n" "$c"; done
@@ -371,24 +479,47 @@ trazer_o_que_e_seu() {  # trazer_o_que_e_seu VELHO NOVO
     for f in "$v"/etc/ssh/ssh_host_*; do [[ -e $f ]] && cp -a "$f" "$n/etc/ssh/"; done
     grub_do_sistema_antigo "$v" "$n"
     escolhas_do_gurim_update "$v" "$n"
-    ok "contas, rede, Flatpaks, impressoras, firewall e pastas do sistema preservados"
+    parar_bancos
+    if ! preservar "$v" "$n" "$@"; then
+        voltar_bancos
+        [[ " $* " == *" --sem-var "* ]] ||   # pelo pendrive em EXT4/XFS o sistema já foi trocado: não dá para parar
+            erro "não consegui trazer todas as suas configurações. Parei para não perder nada; o sistema não foi trocado (veja $LOG)"
+        GUARDADO_FICA=1
+    fi
+    voltar_bancos
+    manter_configuracoes "$n"
+    ok "contas, rede, Flatpaks, impressoras, firewall, configurações dos programas e dados preservados"
 }
 
-# Pacotes que você instalou e que a ISO nova não traz
+# Programas do sistema antigo que a versão nova não traz: os que você instalou e os que vinham no Gurim e
+# saíram da ISO (Firefox, Kate...). Sair da ISO vale para quem instala do zero; atualizar não remove programa.
 pacotes_seus() {  # pacotes_seus VELHO NOVO -> lista
     local v=$1 n=$2
     comm -23 \
-        <(apt-mark -o Dir="$v/" -o Dir::State::status="$v/var/lib/dpkg/status" showmanual 2>/dev/null | sort -u) \
-        <(dpkg-query --admindir="$n/var/lib/dpkg" -W -f='${binary:Package}\n${Package}\n' 2>/dev/null | sort -u) \
-        | grep -vxF -f <(awk '{print $1}' "$MIDIA/casper/filesystem.manifest-remove" 2>/dev/null; echo calamares) \
-        | grep -vE -f <(retirados "$n") || true
+        <({ apt-mark -o Dir="$v/" -o Dir::State::status="$v/var/lib/dpkg/status" showmanual 2>/dev/null
+            # os que não voltaram na troca anterior continuam na fila
+            tr ' ' '\n' < "$v/var/lib/gurim/pacotes-para-reinstalar" 2>/dev/null | sed '/^$/d' || true
+            instalados "$v" | { grep -E -f <(retirados "$n") || true; }; } | sort -u) \
+        <(dpkg-query --admindir="$n/var/lib/dpkg" -W -f='${db:Status-Status} ${binary:Package}\n${db:Status-Status} ${Package}\n' 2>/dev/null \
+            | sed -n 's/^installed //p' | sort -u) \
+        | { grep -vxF -f <(awk '{print $1}' "$MIDIA/casper/filesystem.manifest-remove" 2>/dev/null; echo calamares) || true; } \
+        | { grep -vE -f <(substituidos) || true; }
 }
-# O que o Gurim tirou de propósito (Ark, mintdrivers, GurimDeb...) não volta como "pacote seu": a ISO
-# nova traz a lista em /usr/share/gurim/pacotes-retirados (um nome ou padrão com * por linha)
-retirados() {  # retirados RAIZ_NOVA -> expressões regulares, uma por linha
-    { sed 's/#.*//; s/[[:space:]]//g; /^$/d' "$1/usr/share/gurim/pacotes-retirados" 2>/dev/null; echo calamares; echo timeshift; } \
+instalados() {  # instalados RAIZ -> programas instalados, menos bibliotecas e partes de outros pacotes
+    dpkg-query --admindir="$1/var/lib/dpkg" -W -f='${db:Status-Status} ${binary:Package}\n' 2>/dev/null \
+        | sed -n 's/^installed //p' | { grep -vE '(-data|-common|-extra|-python3)(:amd64)?$|^lib(vlc|qt)' || true; }
+}
+retirados() {  # retirados RAIZ_NOVA -> o que saiu da ISO (um nome ou padrão com * por linha), como expressões
+    { sed 's/#.*//; s/[[:space:]]//g; /^$/d' "$1/usr/share/gurim/pacotes-retirados" 2>/dev/null; echo calamares; } \
         | sed 's/[.+]/\\&/g; s/\*/.*/g; s/^/^/; s/$/(:amd64)?$/'
 }
+# Só estes não voltam: o mesmo programa com outro nome no Gurim (loja, GPU, conversor), o que o instalador usa,
+# as ferramentas do Mint que o Gurim Update substitui e brigariam com ele, e o Timeshift (Gurim Recovery)
+substituidos() {
+    printf '^%s(:amd64)?$\n' calamares timeshift lume-store gpu-pro aliandeb progamer mintupdate mintsources \
+        mintdrivers mintwelcome mint-upgrade-info mintsysadm
+}
+
 # Pacotes instalados por arquivo .deb (RustDesk, Iriun, plugins do OBS...) não estão em repositório nenhum:
 # a ISO nova não os traz e o apt não acha. Antes da troca o .deb é refeito do sistema antigo (dpkg-repack)
 # e guardado em var/lib/gurim (que vem junto para o sistema novo); a reinstalação usa esse arquivo.
@@ -415,7 +546,7 @@ deb_guardado() {  # deb_guardado RAIZ PACOTE -> caminho do .deb guardado, visto 
 }
 guardar_debs() {  # guardar_debs VELHO PACOTES...: guarda em VELHO o .deb do que não vem de repositório
     local v=$1 p d=$1/$GUARDADOS locais=() falhou=(); shift
-    rm -rf "$d"
+    # os que já estão guardados e ainda não voltaram continuam lá
     for p in "$@"; do sem_repositorio "$v" "$p" && locais+=("$p"); done
     ((${#locais[@]})) || return 0
     passo "Guardando ${#locais[@]} pacote(s) que você instalou por arquivo .deb: ${locais[*]}"
@@ -424,7 +555,14 @@ guardar_debs() {  # guardar_debs VELHO PACOTES...: guarda em VELHO o .deb do que
         return 0
     fi
     mkdir -p "$d"
-    for p in "${locais[@]}"; do refazer_deb "$v" "$d" "$p" || falhou+=("$p"); done
+    local t f; t=$(mktemp -d "$d/.novo.XXXXXX")
+    for p in "${locais[@]}"; do
+        if refazer_deb "$v" "$t" "$p" && f=$(ls "$t"/*.deb 2>/dev/null | head -1) && [[ -n $f ]]; then
+            rm -f "$d/${p%%:*}_"*.deb; mv "$f" "$d/"      # só troca o guardado antigo depois de ter o novo
+        elif ! deb_guardado "$v" "$p" >/dev/null; then falhou+=("$p"); fi
+        rm -f "$t"/*
+    done
+    rmdir "$t"
     ((${#falhou[@]})) && aviso "não consegui guardar o .deb de: ${falhou[*]}"
     return 0
 }
@@ -538,10 +676,21 @@ simular_efi() {
         erro "não consegui resolver os pacotes EFI da mídia"
 }
 
+# A imagem 0.5.4 saiu com programas do Gurim sem permissão de execução (entre eles o que abre a janela
+# de senha): o sistema novo já começa certo.
+programas_executaveis() {  # programas_executaveis RAIZ
+    local f
+    for f in gurim-polkit-agente gurim-tema-vigia gurim-botoes-gtk gurim-teclado-led; do
+        f=${1%/}/usr/lib/gurim/$f
+        if [[ -f $f && ! -L $f && ! -x $f ]]; then chmod 755 "$f"; fi
+    done
+}
+
 # Últimos ajustes que o instalador faz: tira o que é só da sessão live, GRUB EFI assinado
 ajustes_do_instalador() {  # ajustes_do_instalador RAIZ TINHA_EFI
     local r=$1 tinha_efi=$2
     mkdir -p "$FERR"
+    programas_executaveis "$r"
     cp "$r/usr/lib/gurim/calamares/finalizar" "$FERR/" ||
         erro "falta a finalização do instalador"
     if [[ $tinha_efi == sim ]]; then
@@ -560,27 +709,44 @@ atualizar_btrfs() {
     antes=@antes-${ver_velho}-$(date +%Y%m%d-%H%M)
     checar_versoes "$ver_velho" "$ver_novo"
 
+    # Confere gravação no topo antes de criar/remover @novo. Se Btrfs reportou erro e
+    # remontou a raiz como ro, não tenta continuar nem começa a troca de subvolumes.
+    [[ ",$(findmnt -n -o OPTIONS -T "$TOPO")," == *,rw,* ]] || erro "o Btrfs está somente leitura; não vou iniciar a migração"
+    [[ -d $velho && -f $velho/usr/lib/os-release ]] || erro "a versão anterior não está íntegra; não vou iniciar a migração"
+    # @novo é só a cópia de trabalho de uma tentativa interrompida: nunca foi o sistema em uso. Se ficasse, a
+    # pessoa não conseguiria mais atualizar.
+    if [[ -e $novo ]]; then
+        aviso "descartando a cópia de trabalho de uma tentativa anterior que não terminou"
+        btrfs subvolume delete -R "$novo" >/dev/null 2>&1 || btrfs subvolume delete "$novo" >/dev/null ||
+            erro "não consegui descartar $novo; nada foi alterado no sistema em uso"
+    fi
+
     preciso=$(( $(du -sx --block-size=1M "$SQ" 2>/dev/null | cut -f1) + 2048 ))
     livre=$(df --output=avail -BM "$TOPO" | tail -1 | tr -dc 0-9)
     ((livre > preciso)) || erro "espaço insuficiente: preciso de ${preciso} MB livres, há ${livre} MB"
 
-    confirmar "Atualizar Gurim OS $ver_velho → $ver_novo em $DEV? O sistema atual fica guardado como $antes."
     if dpkg-query --admindir="$velho/var/lib/dpkg" -W -f='${Status}' grub-efi-amd64 2>/dev/null | grep -q 'ok installed'; then
         tinha_efi=sim
         simular_efi
     fi
     mapfile -t pacotes < <(pacotes_seus "$velho" "$SQ")
+    confirmar "Trocar do Gurim OS $ver_velho para o $ver_novo?\n\nConferi o disco, o espaço e a inicialização: está tudo certo.\n\n• O sistema novo é montado ao lado do atual. Você pode continuar usando o computador.\n• Suas pastas, contas, senhas, Wi-Fi e configurações vêm junto.\n• ${#pacotes[@]} programa(s) que você instalou voltam no sistema novo.\n• Usa cerca de $(gb "$preciso") de disco. Você tem $(gb "$livre") livres.\n• O sistema atual fica guardado inteiro e dá para voltar a ele.\n• A troca só vale depois de reiniciar. Se algo falhar antes, o atual continua como está."
     guardar_debs "$velho" "${pacotes[@]}"
 
-    if [[ -e $novo ]]; then btrfs subvolume delete -R "$novo" >/dev/null 2>&1 || btrfs subvolume delete "$novo" >/dev/null; fi
-    btrfs subvolume create "$novo" >/dev/null
+    btrfs subvolume create "$novo" >/dev/null || erro "não consegui criar o subvolume de trabalho; a versão anterior continua ativa"
     passo "Copiando o sistema novo (alguns minutos)"
     rsync -aHAX --info=progress2 --no-inc-recursive "$SQ/" "$novo/"
-    trazer_o_que_e_seu "$velho" "$novo"
+    # Não trocar para uma árvore incompleta: confere metadados essenciais e falhas de leitura/escrita.
+    [[ -s $novo/usr/lib/os-release && -s $novo/usr/lib/systemd/systemd && -s $novo/etc/fstab ]] ||
+        erro "a cópia nova está incompleta; o sistema em uso foi mantido"
+    [[ ",$(findmnt -n -o OPTIONS -T "$TOPO")," == *,rw,* ]] ||
+        erro "o Btrfs passou a somente leitura durante a cópia; o sistema em uso foi mantido"
+    trazer_o_que_e_seu "$velho" "$novo" --atravessar
 
     passo "Trocando o sistema: $ver_velho fica guardado como $antes"
     mv "$TOPO/@" "$TOPO/$antes"
-    mv "$TOPO/@novo" "$TOPO/@"
+    # sem @ o computador não inicia: se a segunda parte da troca falhar, o sistema em uso volta ao lugar
+    mv "$TOPO/@novo" "$TOPO/@" || { mv "$TOPO/$antes" "$TOPO/@"; erro "não consegui trocar o sistema; o atual foi mantido"; }
     EM_TROCA=$antes
     trap 'desfazer_troca "$EM_TROCA"' ERR
     montar -o subvol=@ "$DEV" "$RAIZ"
@@ -589,6 +755,7 @@ atualizar_btrfs() {
     reinstalar_seus "$RAIZ" "${pacotes[@]}"
     motor_no_novo "$RAIZ"
     sem_timeshift "$RAIZ"
+    configuracoes_prontas "$RAIZ"
     inicializacao "$RAIZ"
     devolver_resolv "$RAIZ"
     trap_padrao
@@ -621,14 +788,81 @@ desfazer() {
     # o nome termina na data: @antes-<versão>-AAAAMMDD-HHMM
     ultimo=$(cd "$TOPO" && ls -d @antes-* 2>/dev/null | awk '{n=split($0,p,"-"); print p[n-1] p[n], $0}' | sort | tail -1 | cut -d' ' -f2)
     [[ -n $ultimo ]] || erro "não há sistema anterior guardado"
-    confirmar "Voltar para $ultimo (Gurim OS $(versao_de "$TOPO/$ultimo"))? O sistema atual fica como @desfeito-*."
-    mv "$TOPO/@" "$TOPO/@desfeito-$(date +%Y%m%d-%H%M)"
-    mv "$TOPO/$ultimo" "$TOPO/@"
+    voltar_btrfs "$ultimo"
+}
+
+# Põe no lugar do @ uma cópia anterior (@antes-*, que muda de nome) ou um snapshot (que continua guardado: entra
+# uma cópia gravável dele). O sistema em uso vira @desfeito-*; se algo falhar, ele volta ao lugar.
+voltar_btrfs() {  # voltar_btrfs ID
+    local id=$1 origem sub agora novo=$TOPO/@novo
+    if [[ $id == @* ]]; then origem=$TOPO/$id; else origem=$TOPO/@gurim-snapshots/$id/sistema; fi
+    [[ -d $origem && ! -L $origem ]] || erro "não achei $id"
+    eh_gurim "$origem" && [[ -s $origem/etc/fstab && -s $origem/usr/lib/systemd/systemd ]] ||
+        erro "$id está incompleto; nada foi alterado"
+    [[ ",$(findmnt -n -o OPTIONS -T "$TOPO")," == *,rw,* ]] || erro "o Btrfs está somente leitura; nada foi alterado"
+    agora=@desfeito-$(date +%Y%m%d-%H%M)
+    [[ ! -e $TOPO/$agora ]] || erro "o sistema acabou de ser trocado; espere um minuto e tente de novo"
+    confirmar "Voltar o sistema para $id (Gurim OS $(versao_de "$origem"))? Programas, configurações do sistema, contas e senhas voltam a ser os daquele dia. Sua pasta pessoal não muda. O sistema atual fica guardado como $agora."
+    if [[ $id != @* ]]; then
+        if [[ -e $novo ]]; then
+            btrfs subvolume delete -R "$novo" >/dev/null || erro "não consegui descartar $novo; nada foi alterado"
+        fi
+        passo "Preparando a cópia do snapshot"
+        btrfs subvolume snapshot "$origem" "$novo" >/dev/null || erro "não consegui copiar o snapshot; nada foi alterado"
+        # um snapshot não inclui os subvolumes de dentro do @ (contêineres, máquinas): vão os de agora, no lugar
+        # da pasta vazia que ficou no snapshot (o mv recusa se ela não estiver vazia)
+        while read -r sub; do
+            [[ -n $sub && -d $novo/$sub ]] || continue
+            btrfs subvolume snapshot "$TOPO/@/$sub" "$novo/$sub.gurim-novo" >/dev/null ||
+                erro "não consegui trazer /$sub; nada foi alterado"
+            mv -T "$novo/$sub.gurim-novo" "$novo/$sub" || erro "não consegui trazer /$sub; nada foi alterado"
+        done < <(btrfs subvolume list -o "$TOPO/@" | sed -n 's|.* path @/||p' | sort)
+        origem=$novo
+    fi
+    passo "Trocando o sistema: o atual fica guardado como $agora"
+    mv -T "$TOPO/@" "$TOPO/$agora"
+    mv -T "$origem" "$TOPO/@" || { mv -T "$TOPO/$agora" "$TOPO/@"; erro "não consegui trocar o sistema; o atual foi mantido"; }
+    EM_TROCA=$agora
+    trap 'desfazer_troca "$EM_TROCA"' ERR
     montar -o subvol=@ "$DEV" "$RAIZ"
     montar_sistema "$RAIZ"
     inicializacao "$RAIZ"
     devolver_resolv "$RAIZ"
-    ok "Pronto: reinicie para voltar ao sistema anterior."
+    trap_padrao
+    EM_TROCA=""
+    ok "Pronto: reinicie para usar o sistema de $id."
+}
+
+restaurar() {
+    achar_alvo
+    if [[ $FS == btrfs ]]; then
+        [[ $PONTO != .* ]] || erro "não achei $PONTO"
+        voltar_btrfs "$PONTO"
+    elif [[ $FS == ext4 ]] && ! ao_vivo; then
+        [[ $PONTO != @* ]] || erro "não achei $PONTO"
+        if [[ $PONTO == .* ]]; then voltar_ext4 "/$PONTO"
+        else voltar_ext4 "/.gurim-snapshots/$PONTO/sistema" copiar; fi
+    else
+        erro "restaurar snapshot só existe em Btrfs e no EXT4 com o sistema ligado"
+    fi
+}
+
+pontos() {
+    achar_alvo
+    local t="" d r
+    if [[ $FS == btrfs ]]; then t=$TOPO; elif ao_vivo; then t=$RAIZ; fi
+    for d in "$t"/@gurim-snapshots/* "$t"/.gurim-snapshots/* "$t"/@antes-* "$t"/@desfeito-* "$t"/.gurim-anterior-*; do
+        [[ -d $d && $d != *.parcial ]] || continue
+        r=$d; [[ ! -d $d/sistema ]] || r=$d/sistema
+        echo "${d##*/}  Gurim OS $(versao_de "$r")"
+    done
+}
+
+# A janela do Gurim Update lê a lista de snapshots sem senha; quem muda alguma coisa refaz a lista
+listar_snapshots() {
+    local a
+    a=$(dirname "$(dirname "$(readlink -f "$0")")")/libexec/gurim-update-snapshots
+    if ! ao_vivo && [[ -x $a ]]; then "$a" indice || true; fi
 }
 
 limpar() {
@@ -639,7 +873,7 @@ limpar() {
     lista=$(cd "$TOPO" && ls -d @antes-* @desfeito-* @falhou-* @novo 2>/dev/null || true)
     [[ -n $lista ]] || { ok "nada para limpar"; return; }
     echo "$lista"
-    confirmar "Apagar essas cópias antigas do sistema? Não dá para desfazer depois."
+    confirmar "Apagar essas cópias antigas do sistema? Não dá para desfazer depois.${AVISO_LIMPAR:-}"
     local s
     for s in $lista; do
         btrfs subvolume delete -R "$TOPO/$s" >/dev/null 2>&1 || btrfs subvolume delete "$TOPO/$s" >/dev/null
@@ -828,6 +1062,33 @@ agendar_ext4() {  # agendar_ext4 NOVO KERNEL: marca tudo e põe a troca no initr
     sync
 }
 
+# Os bancos de dados deste sistema param só enquanto os arquivos deles são copiados: a cópia fica íntegra
+BANCOS=()
+parar_bancos() {
+    local u
+    ! ao_vivo || return 0
+    for u in $(systemctl list-units --type=service --state=running --no-legend --plain 2>/dev/null | awk '{print $1}' \
+               | grep -E '^(mysql|mariadb|postgresql|mongod|redis-server|valkey-server|influxdb|couchdb)([@-].*)?\.service$'); do
+        passo "Parando $u durante a cópia dos dados"
+        systemctl stop "$u" && BANCOS+=("$u") || aviso "não consegui parar $u"
+    done
+    return 0
+}
+voltar_bancos() {
+    local u
+    for u in "${BANCOS[@]}"; do systemctl start "$u" || aviso "inicie à mão: sudo systemctl start $u"; done
+    BANCOS=()
+}
+tamanho_dos_dados() {  # tamanho_dos_dados NOVO -> MB das pastas de /var que só existem no sistema atual
+    local d total=0
+    for d in /var/* /var/lib/*; do
+        [[ -d $d && ! -L $d && ! -e $1$d ]] || continue
+        case " ${EXT4_GRANDES[*]} " in *" ${d#/} "*) continue ;; esac
+        total=$((total + $(du -sxm "$d" 2>/dev/null | cut -f1)))
+    done
+    echo "$total"
+}
+
 lista_grandes() {  # lista_grandes -> as pastas grandes que existem neste sistema
     local p
     for p in "${EXT4_GRANDES[@]}"; do [[ -e /$p ]] && echo "$p"; done
@@ -835,7 +1096,7 @@ lista_grandes() {  # lista_grandes -> as pastas grandes que existem neste sistem
 }
 
 atualizar_ext4() {
-    local novo=/.gurim-ext4 kernel cfg livre preciso d tinha_efi=nao pacotes uuid grandes
+    local novo=/.gurim-ext4 kernel cfg livre preciso d m tinha_efi=nao pacotes uuid grandes
     kernel=$(uname -r)
     uuid=$(findmnt -no UUID /)
     [[ -n $uuid && $(findmnt -no FSROOT /) == / && -b $DEV && -x /usr/bin/gnumv ]] ||
@@ -843,6 +1104,16 @@ atualizar_ext4() {
     for d in $EXT4_DIRS; do
         [[ -d /$d && ! -L /$d ]] && ! mountpoint -q "/$d" || erro "use o pendrive para atualizar com /$d separado"
     done
+    # Preparação interrompida antes de agendar a troca: é só uma cópia incompleta, o sistema em uso não a conhece.
+    # Mandar a pessoa usar --limpar apagaria junto a cópia do sistema anterior.
+    # Só com a marca "copiando", posta por esta função: em --desfazer essa pasta é a cópia do sistema anterior.
+    if [[ -d $novo && ! -L $novo && -e $novo/copiando && ! -e $novo/pronto && ! -e $novo/initrd.original ]]; then
+        aviso "descartando uma preparação anterior que não terminou"
+        while read -r m; do umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null || true
+        done < <(findmnt -rn -o TARGET | grep "^$novo/" | tac || true)
+        ! grep -q " $novo/" /proc/self/mountinfo || erro "ainda há algo montado em $novo. Reinicie o computador e tente de novo; nada foi alterado."
+        rm -rf --one-file-system -- "$novo"
+    fi
     [[ ! -e $novo && ! -L $novo ]] ||
         erro "já existe uma atualização preparada em $novo. Para cancelar: sudo gurim-atualizar-sistema --limpar"
     conferir_kernel_ext4 "$kernel"
@@ -853,18 +1124,20 @@ atualizar_ext4() {
     for d in /opt /usr/local /var/lib/gurim; do
         [[ ! -d $d ]] || preciso=$((preciso + $(du -sx --block-size=1M "$d" | cut -f1)))
     done
+    preciso=$((preciso + $(tamanho_dos_dados "$SQ")))
     ((livre > preciso)) || erro "EXT4 precisa de pelo menos $preciso MB livres. Há $livre MB."
     [[ -z $(dpkg --audit) ]] || erro "termine a instalação de pacotes pendentes antes de atualizar"
-    confirmar "Preparar o Gurim OS $(versao_de "$SQ") em EXT4? Salve seu trabalho e faça backup. Reinicie ao terminar. Durante a troca, o computador reiniciará mais uma vez. A cópia anterior ocupará espaço no disco."
     if dpkg-query -W -f='${Status}' grub-efi-amd64 2>/dev/null | grep -q 'ok installed'; then
         tinha_efi=sim
         simular_efi
     fi
     mapfile -t pacotes < <(pacotes_seus / "$SQ")
+    confirmar "Trocar do Gurim OS $(versao_de /) para o $(versao_de "$SQ")?\n\nConferi o disco, o espaço e a inicialização: está tudo certo.\n\n• O sistema novo é preparado ao lado do atual.\n• Suas pastas, contas, senhas, Wi-Fi e configurações vêm junto.\n• ${#pacotes[@]} programa(s) que você instalou voltam no sistema novo.\n• Usa cerca de $(gb "$preciso") de disco. Você tem $(gb "$livre") livres.\n• Ao terminar, salve seu trabalho e reinicie. O computador reinicia mais uma vez sozinho: não desligue nesse momento.\n• O sistema atual fica guardado e dá para voltar a ele. Mesmo assim, tenha uma cópia dos arquivos importantes."
     guardar_debs / "${pacotes[@]}"
     mkdir -m 700 "$novo"
-    trap 'desmontar_tudo
-        if [[ ! -e /.gurim-ext4/pronto && ! -e /.gurim-ext4/initrd.original ]] &&
+    touch "$novo/copiando"
+    trap 'voltar_bancos; desmontar_tudo
+        if [[ -e /.gurim-ext4/copiando && ! -e /.gurim-ext4/pronto && ! -e /.gurim-ext4/initrd.original ]] &&
            ! grep -q " /.gurim-ext4/" /proc/self/mountinfo; then
             rm -rf --one-file-system -- /.gurim-ext4
         fi' EXIT
@@ -881,7 +1154,7 @@ atualizar_ext4() {
         manter+=("$d")
     done
     TRAZER=("${manter[@]}")
-    trazer_o_que_e_seu / "$novo"
+    trazer_o_que_e_seu / "$novo" --sem-raiz
     printf '%s\n' "${grandes[@]}" >"$novo/mover"
     cp -a /boot/grub "$novo/boot/"
     passo "Trocando o sistema no próximo boot: preparando o novo"
@@ -891,6 +1164,7 @@ atualizar_ext4() {
     reinstalar_seus "$novo" "${pacotes[@]}"
     motor_no_novo "$novo"
     sem_timeshift "$novo"
+    configuracoes_prontas "$novo"
     passo "Gerando a inicialização e conferindo o EXT4"
     chroot "$novo" update-initramfs -c -k all || chroot "$novo" update-initramfs -u -k all
     # sem o os-prober: no chroot ele acha o sistema em uso na mesma partição e põe uma entrada a mais no menu
@@ -919,6 +1193,7 @@ atualizar_ext4() {
     grub_do_atual "$novo"
     agendar_concluir "$novo"
     cp "$LOG" "$novo/var/log/"
+    rm -f "$novo/copiando"
     agendar_ext4 "$novo" "$kernel"
     ok "EXT4 pronto para a troca. Reinicie agora sem alterar programas ou configurações. Haverá uma segunda reinicialização automática."
     echo "    O sistema atual fica guardado em /.gurim-anterior-*. Para voltar a ele: sudo gurim-atualizar-sistema --desfazer"
@@ -931,36 +1206,63 @@ ultimo_anterior_ext4() {  # o nome termina no instante da troca (segundos)
 }
 
 desfazer_ext4() {
-    local n=/.gurim-ext4 ant kernel d
-    kernel=$(uname -r)
-    ant=$(ultimo_anterior_ext4)
+    local ant; ant=$(ultimo_anterior_ext4)
     [[ -n $ant ]] || erro "não há sistema anterior guardado"
+    voltar_ext4 "$ant"
+}
+
+# Prepara a volta para uma cópia anterior (que muda de lugar) ou, com "copiar", para um snapshot (que continua
+# guardado: os arquivos dele são hardlinks com os outros snapshots e não podem virar o sistema em uso).
+voltar_ext4() {  # voltar_ext4 PASTA [copiar]
+    local n=/.gurim-ext4 ant=$1 kernel d livre preciso
+    kernel=$(uname -r)
     [[ ! -e $n && ! -L $n ]] || erro "já existe uma troca preparada em $n. Para cancelar: sudo gurim-atualizar-sistema --limpar"
     for d in $EXT4_DIRS; do
         [[ -d $ant/$d && ! -L $ant/$d ]] || erro "a cópia $ant está incompleta (falta /$d)"
         [[ ! -e /$d/.gurim-novo ]] || erro "marcador de troca inesperado em /$d"
+        ! mountpoint -q "/$d" || erro "/$d fica em outra partição; não dá para trocar"
     done
     eh_gurim "$ant" || erro "$ant não tem o Gurim OS"
     [[ -x /usr/bin/gnumv ]] || erro "falta o /usr/bin/gnumv"
     conferir_kernel_ext4 "$kernel"
-    confirmar "Voltar para o Gurim OS $(versao_de "$ant")? A troca acontece no próximo boot, e o computador reinicia mais uma vez sozinho. O sistema atual fica guardado em /.gurim-anterior-*."
-    mv -T "$ant" "$n"
+    if [[ ${2:-} == copiar ]]; then
+        livre=$(df --output=avail -BM / | tail -1 | tr -dc 0-9)
+        preciso=$(( $(du -sxm "$ant" | cut -f1) + 2048 ))
+        ((livre > preciso)) || erro "restaurar precisa de $preciso MB livres, e há $livre MB. Nada foi alterado."
+    fi
+    confirmar "Voltar para o Gurim OS $(versao_de "$ant")? Programas, configurações do sistema, contas e senhas voltam a ser os daquele dia. Sua pasta pessoal não muda. A troca acontece no próximo boot, e o computador reinicia mais uma vez sozinho. O sistema atual fica guardado em /.gurim-anterior-*."
+    if [[ ${2:-} == copiar ]]; then
+        mkdir -m 700 "$n"
+        touch "$n/copiando"
+        trap 'desmontar_tudo
+            if [[ -e /.gurim-ext4/copiando && ! -e /.gurim-ext4/pronto && ! -e /.gurim-ext4/initrd.original ]]; then
+                rm -rf --one-file-system -- /.gurim-ext4
+            fi' EXIT
+        passo "Copiando o snapshot (alguns minutos)"
+        rsync -aHAX --numeric-ids --info=progress2 --no-inc-recursive "$ant/" "$n/"
+        chmod 700 "$n"
+    else
+        mv -T "$ant" "$n"
+    fi
     rm -f "$n"/{pronto,id,kernel,mover,inicial,initrd.original}
     lista_grandes >"$n/mover"
     grub_do_atual "$n"
     agendar_concluir "$n"
+    rm -f "$n/copiando"
     agendar_ext4 "$n" "$kernel"
     ok "Pronto: reinicie para voltar ao Gurim OS $(versao_de "$n"). Haverá uma segunda reinicialização automática."
 }
 
 limpar_ext4() {
     local lista=() d cancelar=0
-    for d in /.gurim-anterior-*; do [[ -d $d ]] && lista+=("$d"); done
+    for d in /.gurim-anterior-* /.gurim-configuracoes-*; do [[ -d $d ]] && lista+=("$d"); done
     [[ -e /.gurim-ext4 ]] && cancelar=1
     ((${#lista[@]} || cancelar)) || { ok "nada para limpar"; return 0; }
     ((cancelar)) && echo "/.gurim-ext4 (troca preparada e ainda não feita: será cancelada)"
+    if ((cancelar)); then
+        confirmar "Cancelar a troca preparada? O sistema em uso e as cópias anteriores continuam como estão."
+    fi
     ((${#lista[@]})) && printf '%s (Gurim OS %s)\n' $(for d in "${lista[@]}"; do echo "$d $(versao_de "$d")"; done)
-    confirmar "Apagar essas cópias do sistema? Não dá para desfazer depois."
     if ((cancelar)); then
         rm -f /.gurim-ext4/pronto; sync
         tirar_gancho_ext4
@@ -968,6 +1270,11 @@ limpar_ext4() {
         for d in $EXT4_DIRS; do rm -f "/$d/.gurim-novo"; done
         rm -rf --one-file-system -- /.gurim-ext4
         ok "troca preparada cancelada"
+    fi
+    ((${#lista[@]})) || return 0
+    # pergunta própria: cancelar uma troca não pode levar junto a cópia do sistema anterior
+    if ! perguntar "Apagar essas cópias do sistema? Não dá para desfazer depois.${AVISO_LIMPAR:-}"; then
+        ok "as cópias anteriores foram mantidas"; return 0
     fi
     for d in "${lista[@]}"; do
         passo "Apagando $d"
@@ -978,59 +1285,96 @@ limpar_ext4() {
 }
 
 # ------------------------------------------------------------------ ext4 / xfs (pelo pendrive)
+so_do_antigo() {  # so_do_antigo VELHO NOVO -> pastas de dados que o rsync --delete apagaria
+    local v=$1 n=$2 p
+    printf '%s\n' mnt media var/www var/mail var/local var/opt var/games var/spool/cron var/spool/at var/lib/samba
+    ( cd "$v" && shopt -s dotglob nullglob && for p in * var/* var/lib/*; do
+        [[ ! -e $n/$p && ! -L $n/$p ]] || continue
+        case $p in var/cache*|var/tmp*|var/run|var/lock|var/crash*|var/lib/apt*|var/lib/dpkg*|var/lib/systemd*|\
+                   var/lib/initramfs-tools|vmlinuz*|initrd.img*|.gurim*) continue ;; esac
+        # nome com caractere especial do rsync vai escapado
+        printf '%s\n' "$p" | sed 's/[][*?\\]/\\&/g'
+      done )
+}
 atualizar_no_lugar() {
-    local r=$RAIZ ver_velho ver_novo guardado tinha_efi=nao pacotes ex=()
+    local r=$RAIZ ver_velho ver_novo guardado tinha_efi=nao pacotes=() ex=() c retomar=0 visao=$BASE/antigo final
+    rm -rf "$visao"
     mountpoint -q "$r" || erro "a partição não está montada em $r"
     eh_gurim "$r" || erro "$DEV não tem o Gurim OS"
     ver_velho=$(versao_de "$r"); ver_novo=$(versao_de "$SQ")
+    # O que é seu é guardado à parte (mesma partição) antes de qualquer cópia. Se uma troca anterior caiu no meio,
+    # essa pasta tem as configurações originais e o que está em /etc já é meio novo: continua dela, nunca a refaz.
+    guardado=$r/.gurim-atualizar-antigo
+    if [[ -s $guardado/dpkg-status && -s $guardado/usr/lib/os-release && -d $guardado/etc ]]; then
+        retomar=1; ver_velho=$(versao_de "$guardado")
+        aviso "uma atualização anterior parou no meio: continuando com as suas configurações que ficaram guardadas"
+    fi
     checar_versoes "$ver_velho" "$ver_novo"
     aviso "Em $FS não há cópia de segurança automática do sistema (o /home não é tocado)."
-    confirmar "Atualizar Gurim OS $ver_velho → $ver_novo em $DEV?"
-    if dpkg-query --admindir="$r/var/lib/dpkg" -W -f='${Status}' grub-efi-amd64 2>/dev/null | grep -q 'ok installed'; then
+    confirmar "Atualizar Gurim OS $ver_velho → $ver_novo em $DEV? Suas pastas, configurações e programas ficam, mas os arquivos do sistema são trocados sem cópia da versão anterior: não dá para desfazer."
+    if ((!retomar)); then
+        # restos de um preparo que nem terminou de guardar: ficam, com outro nome
+        [[ ! -e $guardado ]] || mv "$guardado" "$guardado-incompleto-$(date +%s)"
+        mapfile -t pacotes < <(pacotes_seus "$r" "$SQ")
+        guardar_debs "$r" "${pacotes[@]}"
+        passo "Guardando suas configurações"
+        mkdir -m 700 "$guardado"
+        for c in etc var/lib/dbus var/lib/AccountsService var/lib/bluetooth var/lib/NetworkManager var/lib/fprint \
+                 var/lib/gurim var/lib/ufw var/lib/cups var/lib/upower var/lib/boltd var/lib/sddm var/lib/systemd/linger \
+                 var/log usr/lib/os-release usr/lib/systemd/system usr/lib/systemd/user; do
+            [[ -e $r/$c ]] && { mkdir -p "$guardado/$(dirname "$c")"; cp -a "$r/$c" "$guardado/$c"; }
+        done
+        [[ -f $r/crypto_keyfile.bin ]] && cp -a "$r/crypto_keyfile.bin" "$guardado/"
+        cp -a "$r/var/lib/apt/extended_states" "$guardado/apt-extended_states" 2>/dev/null || true
+        printf '%s\n' "${pacotes[@]}" > "$guardado/pacotes-seus"
+        # por último: é a marca de que está tudo guardado
+        cp -a "$r/var/lib/dpkg/status" "$guardado/dpkg-status.parte"; sync -f "$guardado"
+        mv "$guardado/dpkg-status.parte" "$guardado/dpkg-status"; sync -f "$guardado"
+    fi
+    mkdir -p "$visao/var/lib/dpkg" "$visao/var/lib/apt"
+    cp -a "$guardado/dpkg-status" "$visao/var/lib/dpkg/status"
+    [[ ! -f $guardado/apt-extended_states ]] || cp -a "$guardado/apt-extended_states" "$visao/var/lib/apt/extended_states"
+    if ((retomar)); then
+        if [[ -f $guardado/pacotes-seus ]]; then mapfile -t pacotes < <(sed '/^$/d' "$guardado/pacotes-seus")
+        else mapfile -t pacotes < <(pacotes_seus "$visao" "$SQ"); fi
+    fi
+    if dpkg-query --admindir="$visao/var/lib/dpkg" -W -f='${Status}' grub-efi-amd64 2>/dev/null | grep -q 'ok installed'; then
         tinha_efi=sim
         simular_efi
     fi
-    mapfile -t pacotes < <(pacotes_seus "$r" "$SQ")
-    guardar_debs "$r" "${pacotes[@]}"
-
-    # O que é seu é guardado à parte (mesma partição) e volta depois da cópia
-    guardado=$r/.gurim-atualizar-antigo
-    rm -rf "$guardado"; mkdir -p "$guardado"
-    passo "Guardando suas configurações"
-    local c
-    for c in etc var/lib/dbus var/lib/AccountsService var/lib/bluetooth var/lib/NetworkManager var/lib/fprint \
-             var/lib/gurim var/lib/ufw var/lib/cups var/lib/upower var/lib/boltd var/lib/sddm var/lib/systemd/linger \
-             var/log usr/lib/os-release; do
-        [[ -e $r/$c ]] && { mkdir -p "$guardado/$(dirname "$c")"; cp -a "$r/$c" "$guardado/$c"; }
-    done
-    [[ -f $r/crypto_keyfile.bin ]] && cp -a "$r/crypto_keyfile.bin" "$guardado/"
-    cp -a "$r/var/lib/dpkg/status" "$guardado/dpkg-status"
-    cp -a "$r/var/lib/apt/extended_states" "$guardado/apt-extended_states" 2>/dev/null || true
 
     # Pastas grandes que não mudam de lugar: excluídas da cópia (ficam como estão)
     for c in home var/lib/flatpak var/lib/docker var/lib/containers var/lib/libvirt root opt usr/local srv \
-             boot/efi lost+found .gurim-atualizar-antigo swapfile swap.img; do ex+=(--exclude="/$c"); done
+             boot/efi lost+found swapfile swap.img; do ex+=(--exclude="/$c"); done
+    # /.gurim*: cópias do sistema anterior e o que está guardado. Só saem com --limpar, que pergunta antes
+    ex+=('--exclude=/.gurim*')
     passo "Copiando o sistema novo (alguns minutos)"
+    # dados seus que o sistema novo não tem (bancos, sites, cron, pastas na raiz) nem saem do lugar
+    while IFS= read -r c; do ex+=(--exclude="/$c"); done < <(so_do_antigo "$r" "$SQ")
     rsync -aHAX --delete --info=progress2 --no-inc-recursive "${ex[@]}" "$SQ/" "$r/"
 
     # trazer_o_que_e_seu espera a árvore antiga: monta uma visão com o guardado
-    local visao=$BASE/antigo
-    rm -rf "$visao"; mkdir -p "$visao/var/lib/dpkg" "$visao/var/lib/apt"
     cp -a "$guardado/." "$visao/"
     local fica=" var/lib/flatpak var/lib/docker var/lib/containers var/lib/libvirt root opt usr/local srv " resto=()
     for c in "${TRAZER[@]}"; do [[ $fica == *" $c "* ]] || resto+=("$c"); done
     TRAZER=("${resto[@]}")   # as que ficaram no lugar (excluídas da cópia) não são copiadas
-    trazer_o_que_e_seu "$visao" "$r"
-    rm -rf "$visao" "$guardado"
+    trazer_o_que_e_seu "$visao" "$r" --sem-raiz --sem-var
+    rm -rf "$visao"
 
     trap 'aviso "falhou depois da cópia: o /home está intacto. Veja $LOG"' ERR
     montar_sistema "$r"
     ajustes_do_instalador "$r" "$tinha_efi"
     reinstalar_seus "$r" "${pacotes[@]}"
     sem_timeshift "$r"
+    configuracoes_prontas "$r"
     inicializacao "$r"
     devolver_resolv "$r"
     trap_padrao
+    # terminou: a cópia das configurações antigas fica guardada até a pessoa mandar apagar
+    final=.gurim-configuracoes-$(date +%s)
+    mv "$guardado" "$r/$final"
+    if ((${GUARDADO_FICA:-0})); then aviso "parte das suas configurações não voltou; o original está em /$final"
+    else echo "    As configurações da versão anterior ficaram guardadas em /$final"; fi
     cp "$LOG" "$r/var/log/" 2>/dev/null || true
     ok "Gurim OS $ver_novo pronto. Retire o pendrive e reinicie."
 }
@@ -1091,14 +1435,87 @@ reinstalar_pendentes() {
     ok "reinstalação concluída"
 }
 
+# ------------------------------------------------------------------ resgate (depois de uma troca de versão)
+# As versões até a 1.4.4 só traziam uma lista fixa de pastas. O que ficou está na cópia do sistema anterior.
+anterior_guardado() {  # põe em ANTERIOR a pasta da cópia mais nova do sistema anterior ("" se não há)
+    ANTERIOR=""
+    if [[ $(findmnt -no FSTYPE /) == btrfs ]]; then
+        achar_alvo
+        ANTERIOR=$(cd "$TOPO" && ls -d @antes-* 2>/dev/null | awk '{n=split($0,p,"-"); print p[n-1] p[n], $0}' | sort | tail -1 | cut -d' ' -f2)
+        [[ -z $ANTERIOR ]] || ANTERIOR=$TOPO/$ANTERIOR
+    else
+        ANTERIOR=$(ls -d /.gurim-anterior-* 2>/dev/null | sort | tail -1 || true)
+    fi
+    [[ -z $ANTERIOR || -d $ANTERIOR/etc ]] || ANTERIOR=""
+}
+opcoes_resgate() {  # enche OP com as opções do preservar para comparar ANTERIOR com o sistema em uso
+    local c
+    OP=(--resgatar --base-velha "$(base_de "$ANTERIOR")" --base-nova "$(base_de /)")
+    if [[ $ANTERIOR == /.gurim-anterior-* ]]; then OP+=(--sem-raiz); else OP+=(--atravessar); fi
+    for c in "${TRAZER[@]}"; do OP+=(--pular "$c"); done
+}
+programas_que_faltam() { MIDIA=/nao-existe pacotes_seus "$ANTERIOR" / | { grep -vxF -f <(cat /var/lib/gurim/resgate-dispensados 2>/dev/null; echo) || true; }; }
+resgatar() {
+    local saida total faltam=()
+    ! ao_vivo || erro "o resgate é feito no sistema instalado, não no pendrive"
+    passo "Procurando a versão anterior guardada"
+    anterior_guardado
+    [[ -n $ANTERIOR ]] || { touch /var/lib/gurim/configuracoes-preservadas; ok "não há versão anterior guardada neste computador"; return 0; }
+    opcoes_resgate
+    passo "Comparando com o Gurim OS $(versao_de "$ANTERIOR")"
+    saida=$(python3 -I "$PRESERVAR" trazer "$ANTERIOR" / "${OP[@]}" --simular) || true
+    total=$(sed -n 's/^@@TOTAL //p' <<<"$saida")
+    grep -v '^@@TOTAL' <<<"$saida" || true
+    mapfile -t faltam < <(programas_que_faltam)
+    if ((${total:-0} == 0 && ${#faltam[@]} == 0)); then
+        touch /var/lib/gurim/configuracoes-preservadas
+        ok "nada ficou para trás"; return 0
+    fi
+    if ((${total:-0})); then
+        confirmar "Trazer de volta $total itens (configurações e dados) da versão anterior? O que você já refez no sistema atual não é trocado."
+        python3 -I "$PRESERVAR" trazer "$ANTERIOR" / "${OP[@]}" | sed '/^@@TOTAL/d' || erro "parte não foi copiada (veja $LOG). A versão anterior continua guardada."
+        systemctl daemon-reload || true
+    fi
+    if ((${#faltam[@]})); then
+        passo "Programas da versão anterior que não estão instalados: ${faltam[*]}"
+        if perguntar "Instalar de volta ${#faltam[@]} programa(s)? ${faltam[*]}"; then
+            mkdir -p /var/lib/gurim
+            manter_configuracoes /
+            echo "${faltam[*]}" > /var/lib/gurim/pacotes-para-reinstalar
+            reinstalar_pendentes || aviso "alguns programas não voltaram"
+            rm -f /etc/dpkg/dpkg.cfg.d/zz-gurim-troca
+        else
+            printf '%s\n' "${faltam[@]}" >> /var/lib/gurim/resgate-dispensados
+        fi
+    fi
+    touch /var/lib/gurim/configuracoes-preservadas
+    ok "Resgate concluído. Reinicie para os serviços usarem as configurações trazidas."
+}
+avisar_antes_de_limpar() {  # texto para a pergunta de --limpar: o que ainda só existe na cópia antiga
+    local total
+    AVISO_LIMPAR=""
+    anterior_guardado
+    [[ -n $ANTERIOR ]] || return 0
+    opcoes_resgate
+    total=$(python3 -I "$PRESERVAR" trazer "$ANTERIOR" / "${OP[@]}" --simular 2>/dev/null | sed -n 's/^@@TOTAL //p') || total=""
+    ((${total:-0})) || return 0
+    AVISO_LIMPAR=" ATENÇÃO: $total configurações ou dados seus só existem nessa cópia. Antes de apagar, use \"Trazer de volta o que ficou na versão anterior\"."
+    aviso "$AVISO_LIMPAR"
+}
+
 case $ACAO in
+    resgatar) resgatar; exit ;;
+    limpar) ao_vivo || avisar_antes_de_limpar ;;&
     reinstalar) reinstalar_pendentes; exit ;;
-    desfazer) desfazer; exit ;;
-    limpar) limpar; exit ;;
+    pontos) pontos; exit ;;
+    desfazer) desfazer; listar_snapshots; exit ;;
+    restaurar) restaurar; listar_snapshots; exit ;;
+    limpar) limpar; listar_snapshots; exit ;;
 esac
 
 # Versão do servidor de atualização: baixa e confere antes de qualquer mudança no sistema
 MIDIA_OTA=""
+ao_vivo || conferir_computador
 if [[ -n $OTA ]]; then
     passo "Baixando a versão do servidor de atualização ($OTA)"
     baixador=$(dirname "$(readlink -f "$0")")/../libexec/gurim-ota-baixar
@@ -1150,5 +1567,6 @@ elif [[ $FS == ext4 ]]; then
 else
     erro "sistema de arquivos incompatível"
 fi
+listar_snapshots
 # Deu certo: o que foi baixado do servidor não precisa mais ficar (~4,5 GB)
 if [[ -n $OTA ]]; then rm -rf /var/cache/gurim-ota/*; ok "arquivos baixados apagados"; fi

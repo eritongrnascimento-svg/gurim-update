@@ -56,6 +56,8 @@ def instalados():
         if len(p) == 3 and p[1] == "installed":
             nome, arq = p[0].rsplit(":", 1)
             res[nome if arq in ("amd64", "all") else p[0]] = p[2]
+    if "dpkg" not in res:   # registro vazio ou ilegível: o apt acharia que não há nada instalado
+        raise Recusa("o registro dos programas está danificado. Abra a aba Atualizações e use “Recuperar o registro”.")
     return res
 
 
@@ -228,8 +230,13 @@ def publico(plano):
 
 
 def aplicar(plano):
-    args = ["apt-get", "install", "-y", "-q", "-o", "Dpkg::Options::=--force-confdef",
+    # Sem remoção prevista na simulação, o apt não pode remover nada.
+    trava = [] if plano["simulacao"]["remv"] else ["--no-remove"]
+    args = ["apt-get", "install", "-y", "-q", *trava, "-o", "Dpkg::Options::=--force-confdef",
             "-o", "Dpkg::Options::=--force-confold", *plano["instalar"], *(p + "-" for p in plano["remover"])]
+    guardar = os.path.join(os.path.dirname(os.path.realpath(__file__)), "gurim-update-snapshots")
+    if os.access(guardar, os.X_OK):   # se não der, avisa no registro e segue
+        subprocess.run([guardar, "antes", "Antes de trocar drivers ou kernel"], stdin=subprocess.DEVNULL, env=ENV)
     print("$ " + " ".join(args), flush=True)
     r = subprocess.run(args, stdin=subprocess.DEVNULL, env=ENV)
     if r.returncode:

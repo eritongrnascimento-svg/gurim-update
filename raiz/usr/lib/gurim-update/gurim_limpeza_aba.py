@@ -116,8 +116,8 @@ class AbaLimpeza(Gtk.ScrolledWindow):
         auto = Gtk.Box(spacing=12)
         txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         txt.pack_start(rotulo("<b>Limpar o sistema depois de cada atualização</b>", markup=True), False, False, 0)
-        txt.pack_start(rotulo("Depois de atualizar, tira as dependências sem uso, os restos de programas, os "
-                              "downloads e o lixo (runtimes Flatpak só pela limpeza manual).", "gu-sub"),
+        txt.pack_start(rotulo("Depois de atualizar, tira só os downloads e o lixo. Programas e configurações só saem "
+                              "quando você marca na lista abaixo.", "gu-sub"),
                        False, False, 0)
         auto.pack_start(txt, True, True, 0)
         self.chave_auto = Gtk.Switch(valign=Gtk.Align.CENTER)

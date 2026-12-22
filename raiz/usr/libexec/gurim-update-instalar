@@ -12,12 +12,23 @@
 #                      quebradas (apt-get install -f, sem remover nada)
 #       cache          apaga downloads corrompidos e baixa as listas de pacotes de novo
 #       reinstalar     reinstala os pacotes dados (arquivos ou scripts danificados)
+#       listas         refaz as listas de pacotes danificadas (as antigas voltam se a internet falhar)
+#       relogio        acerta a data e a hora pela internet
+#       gravacao PONTO volta a permitir gravação num disco do sistema que ficou somente leitura (só se não há
+#                      erro registrado nele; ver gurim_saude.py)
+#       banco          recupera /var/lib/dpkg/status da cópia boa mais nova
+#       inicializacao  refaz o initramfs e o menu do GRUB
+#       flatpak        confere e completa os apps Flatpak do sistema
+#       aceitar-mudanca  aceita que um repositório mudou de identidade (só quando o usuário escolhe)
 #       sobrescrever   instala os pacotes dados deixando um substituir arquivo de outro (conflito de
 #                      arquivos entre pacotes; só quando o usuário escolhe)
 #
 # O andamento do APT vai pelo descritor 3 (APT::Status-Fd=3), ligado à mesma saída: com Status-Fd=1 o
 # APT fecha a saída padrão para o dpkg, e os scripts dos pacotes falhavam ao escrever ("echo: I/O
 # error", "sed: couldn't close stdout") — foi assim que o bamfdaemon ficou pela metade.
+# Antes de instalar, confere discos e permissões (gurim_saude.py): se não dá para gravar, para com código 5 sem
+# mudar nada. Se a instalação falha, o catálogo (gurim_reparo.py) diz quais consertos são seguros; eles são feitos
+# e a instalação é tentada de novo, até 3 vezes. O computador não suspende nem desliga enquanto isso.
 # Linhas "gurim-reparo: ..." contam ao app o que foi consertado sozinho.
 set -uo pipefail
 LISTA=/usr/share/gurim/update/apps.json
@@ -25,10 +36,22 @@ LISTA=/usr/share/gurim/update/apps.json
 [[ $(dirname "$(readlink -f "$0")") == /usr/libexec ]] || LISTA=$(dirname "$(readlink -f "$0")")/../share/gurim/update/apps.json
 CACHE=/var/cache/gurim-update
 (( $# )) || { echo "nenhum pacote informado" >&2; exit 2; }
-export DEBIAN_FRONTEND=noninteractive
+export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8   # mensagens sempre iguais: é por elas que o conserto se guia
+# Se a janela do Gurim Update fechar ou travar, a instalação continua até o fim em vez de morrer no meio
+trap '' HUP; trap : PIPE
+AQUI=$(dirname "$(readlink -f "$0")")
+modulo() {   # caminho de um módulo do Gurim Update
+    local d
+    for d in "$AQUI/../lib/gurim-update" "$AQUI/../lib/gurim"; do [[ -f $d/$1 ]] && { echo "$d/$1"; return 0; }; done
+    return 1
+}
+SAUDE=$(modulo gurim_saude.py || true) CATALOGO=$(modulo gurim_reparo.py || true)
+# Sem suspender nem desligar no meio. Acaba sozinho quando este processo termina.
+command -v systemd-inhibit >/dev/null && systemd-inhibit --what=sleep:shutdown:idle --mode=block --who="Gurim Update" \
+    --why="Instalando atualizações" tail --pid=$$ -f /dev/null </dev/null >/dev/null 2>&1 &
 exec 3>&1
 # Espera até 2 minutos por outro instalador (Discover, apt no terminal) em vez de falhar na hora.
-TRAVA=(-o DPkg::Lock::Timeout=120)
+TRAVA=(-o DPkg::Lock::Timeout=120 -o Acquire::Retries=3)
 CONF=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
 STATUS=(-o APT::Status-Fd=3 -o Dpkg::Use-Pty=0)
 
@@ -51,9 +74,66 @@ terminar_pendentes() {
     apt-get install -f -y -q --no-remove "${TRAVA[@]}" "${CONF[@]}" "${STATUS[@]}" </dev/null
 }
 
-if [[ $1 == --reparar ]]; then
-    tipo=${2:-}
-    shift 2 || true
+refazer_listas() {
+    local l=/var/lib/apt/lists g=/var/lib/apt/lists.gurim-antigas
+    rm -rf "$g"; mv "$l" "$g" || return 1
+    install -d -m 755 "$l"; install -d -m 700 -o _apt -g root "$l/partial" 2>/dev/null || install -d -m 755 "$l/partial"
+    if apt-get update -q "${TRAVA[@]}" </dev/null && compgen -G "$l/*Release" >/dev/null; then rm -rf "$g"; return 0; fi
+    reparo "não deu para baixar as listas; as anteriores foram mantidas"
+    rm -rf "$l"; mv "$g" "$l"; return 1
+}
+
+# Com o registro ilegível ou vazio (queda de energia), o APT acha que nada está instalado, responde "0 a atualizar" e
+# sai com sucesso. Por isso o registro é conferido à parte, antes de instalar e antes de dizer que deu certo.
+banco_bom() {
+    [[ $(dpkg-query -W -f='${db:Status-Status}' dpkg 2>/dev/null) == installed ]] && dpkg-query -W >/dev/null 2>&1
+}
+conferir_banco() {
+    banco_bom && return 0
+    echo "dpkg: error: parsing file '/var/lib/dpkg/status'"
+    echo "O registro dos programas instalados está danificado. Nada foi alterado agora."
+    return 1
+}
+
+recuperar_banco() {   # /var/lib/dpkg/status danificado: usa a cópia boa mais nova
+    local d=/var/lib/dpkg t c
+    if banco_bom; then reparo "o registro dos programas está bom"; return 0; fi
+    t=$(mktemp -d) || return 1
+    mkdir "$t/info" "$t/updates" "$t/triggers"
+    for c in "$d/status-old" /var/backups/dpkg.status.0 /var/backups/dpkg.status.{1..6}.gz; do
+        [[ -s $c ]] || continue
+        if [[ $c == *.gz ]]; then gzip -dc "$c" >"$t/status" 2>/dev/null || continue; else cp "$c" "$t/status" || continue; fi
+        # boa = o dpkg lê e o próprio dpkg aparece instalado nela
+        [[ $(dpkg-query --admindir="$t" -W -f='${db:Status-Status}' dpkg 2>/dev/null) == installed ]] || continue
+        dpkg-query --admindir="$t" -W >/dev/null 2>&1 || continue
+        [[ ! -e $d/status ]] || cp -a "$d/status" "$d/status.gurim-danificado-$(date +%s)" || break
+        install -m 644 "$t/status" "$d/status.gurim-novo" && sync -f "$d/status.gurim-novo" &&
+            mv "$d/status.gurim-novo" "$d/status" || break
+        rm -rf "$t"; reparo "registro dos programas recuperado de $c"; return 0
+    done
+    rm -rf "$t"; echo "E: nenhuma cópia do registro dos programas está boa" >&2; return 1
+}
+
+# O kernel mais novo precisa ter initramfs e aparecer no menu; senão o computador não liga nele.
+conferir_inicializacao() {
+    [[ -d /boot/grub ]] && command -v update-initramfs >/dev/null || return 0
+    local k v ruim=0
+    k=$(ls -1 /boot/vmlinuz-* 2>/dev/null | sort -V | tail -1); [[ -n $k ]] || return 0
+    v=${k#/boot/vmlinuz-}
+    if [[ ! -s /boot/initrd.img-$v ]]; then
+        reparo "preparando a inicialização do kernel $v"
+        update-initramfs -c -k "$v" </dev/null || ruim=1
+    fi
+    if [[ -f /boot/grub/grub.cfg ]] && ! grep -qF "vmlinuz-$v" /boot/grub/grub.cfg; then
+        reparo "colocando o kernel $v no menu de inicialização"
+        update-grub </dev/null || ruim=1
+    fi
+    ((ruim == 0)) || echo "update-initramfs: failed (kernel $v)"
+    return $ruim
+}
+
+reparar() {   # reparar TIPO [pacote...]
+    local tipo=$1 extra; shift
     case $tipo in
         pendentes)
             terminar_pendentes ;;
@@ -63,8 +143,36 @@ if [[ $1 == --reparar ]]; then
             rm -rf /var/lib/apt/lists/partial/*
             reparo "baixando as listas de pacotes de novo"
             apt-get update -q "${TRAVA[@]}" </dev/null ;;
+        listas)
+            reparo "refazendo as listas de pacotes"
+            refazer_listas ;;
+        relogio)
+            reparo "acertando a data e a hora pela internet"
+            timedatectl set-ntp true || return 1
+            systemctl try-restart systemd-timesyncd.service chrony.service 2>/dev/null
+            for _ in $(seq 15); do
+                [[ $(timedatectl show -p NTPSynchronized --value) == yes ]] && { reparo "relógio certo: $(date '+%d/%m/%Y %H:%M')"; return 0; }
+                sleep 2
+            done
+            echo "o relógio não foi acertado (sem internet?). Acerte a data e a hora nas Configurações." >&2; return 1 ;;
+        gravacao)
+            [[ ${1:-} == /* && -n $SAUDE ]] || { echo "informe o disco" >&2; return 2; }
+            reparo "conferindo o disco em $1"
+            python3 -I "$SAUDE" liberar "$1" ;;
+        banco)
+            reparo "procurando uma cópia boa do registro dos programas"
+            recuperar_banco && terminar_pendentes ;;
+        inicializacao)
+            reparo "refazendo a inicialização (initramfs e GRUB)"
+            update-initramfs -u -k all </dev/null && update-grub </dev/null && conferir_inicializacao ;;
+        flatpak)
+            reparo "conferindo os apps Flatpak"
+            flatpak repair --system </dev/null ;;
+        aceitar-mudanca)
+            reparo "aceitando a mudança do repositório"
+            apt-get update -q --allow-releaseinfo-change "${TRAVA[@]}" </dev/null ;;
         reinstalar|sobrescrever)
-            (( $# )) || { echo "nenhum pacote informado" >&2; exit 2; }
+            (( $# )) || { echo "nenhum pacote informado" >&2; return 2; }
             nomes_validos "$@"
             extra=(--reinstall)
             if [[ $tipo == sobrescrever ]]; then
@@ -76,10 +184,26 @@ if [[ $1 == --reparar ]]; then
             pendentes_dpkg && { dpkg --force-confdef --force-confold --configure -a </dev/null || true; }
             apt-get install -y -q --no-remove "${extra[@]}" "${TRAVA[@]}" "${CONF[@]}" "${STATUS[@]}" "$@" </dev/null ;;
         *)
-            echo "reparo desconhecido: $tipo" >&2; exit 2 ;;
+            echo "reparo desconhecido: $tipo" >&2; return 2 ;;
     esac
+}
+
+if [[ $1 == --reparar ]]; then
+    shift
+    (( $# )) || { echo "informe o reparo" >&2; exit 2; }
+    reparar "$@"
     exit
 fi
+
+# Discos e permissões antes de mudar qualquer coisa
+conferir_computador() {
+    [[ -n $SAUDE ]] || return 0
+    local codigo=0
+    python3 -I "$SAUDE" antes </dev/null || codigo=$?
+    [[ $codigo != 5 ]] || exit 5
+    conferir_banco || exit 1
+    return 0
+}
 
 # Atualiza o próprio Update antes dos demais pacotes da transação.
 atualizar_update() {
@@ -106,6 +230,14 @@ limpar_depois() {
     return 0
 }
 
+SNAPSHOTS=$(dirname "$(readlink -f "$0")")/gurim-update-snapshots
+# Guarda o sistema antes de mudar (se a opção estiver ligada). Sem espaço ou sem suporte, avisa e segue.
+snapshot_antes() {
+    [[ -x $SNAPSHOTS ]] || return 0
+    "$SNAPSHOTS" antes "Antes de atualizar $1 programa(s)" </dev/null || reparo "seguindo sem snapshot"
+    return 0
+}
+
 if [[ $1 == --limpar ]]; then
     LIMPAR_DEPOIS=1
     shift
@@ -116,7 +248,10 @@ if [[ $1 == --apt ]]; then
     shift
     (( $# )) || { echo "nenhum pacote informado" >&2; exit 2; }
     nomes_validos "$@"
-    atualizar_update || exit $?
+    conferir_computador
+    snapshot_antes $#
+    # Se só ele falhar (sem internet, por exemplo), o laço abaixo trata a causa e a janela explica
+    atualizar_update || reparo "o Gurim Update fica para a próxima; seguindo com os outros programas"
     instalar() {
         # A primeira versão dos dois aplicativos veio na ISO como arquivos avulsos.
         # Só esses dois podem entrar sem --only-upgrade e apenas onde já existem.
@@ -142,11 +277,35 @@ if [[ $1 == --apt ]]; then
         reparo "uma atualização anterior ficou pela metade; terminando antes de continuar"
         terminar_pendentes || true
     fi
-    instalar "$@" && { limpar_depois; exit 0; }
-    # Falhou: um conserto automático e uma nova tentativa. O que sobrar vai para a janela de reparo.
-    reparo "a atualização falhou; tentando consertar sozinho e instalar de novo"
-    terminar_pendentes || true
-    instalar "$@" && { reparo "consertado: a segunda tentativa deu certo"; limpar_depois; exit 0; }
+    REG=$(mktemp) || exit 1
+    trap 'rm -f "$REG"' EXIT
+    feitos=" "
+    for tentativa in 1 2 3; do
+        # a saída vai para a janela e para o registro que o catálogo lê; o código é o do apt
+        : >"$REG"
+        { instalar "$@"; echo "$?" >"$REG.codigo"; } 2>&1 3>&1 | (trap '' PIPE; exec tee -a --output-error=warn "$REG")
+        codigo=$(cat "$REG.codigo" 2>/dev/null || echo 1); rm -f "$REG.codigo"
+        conferir_banco || exit 1
+        if [[ $codigo == 0 ]] && conferir_inicializacao 2>&1; then
+            ((tentativa == 1)) || reparo "consertado: a tentativa $tentativa deu certo"
+            limpar_depois; exit 0
+        fi
+        [[ $codigo != 0 ]] || exit 1   # instalou, mas a inicialização não ficou pronta: a janela explica
+        [[ -n $CATALOGO ]] || break
+        # só consertos ainda não feitos: repetir o mesmo não muda o resultado
+        novos=()
+        while IFS= read -r c; do
+            [[ -n $c && $feitos != *" [$c] "* ]] && { novos+=("$c"); feitos+=" [$c] "; }
+        done < <(python3 -I "$CATALOGO" automaticos "$REG")
+        ((tentativa < 3 && ${#novos[@]})) || break
+        reparo "a atualização falhou; o Gurim vai consertar e tentar de novo"
+        for c in "${novos[@]}"; do
+            read -r -a partes <<<"$c"
+            if [[ ${partes[0]} == reinstalar ]]; then nomes_validos "${partes[@]:1}"; fi
+            reparar "${partes[@]}" || true
+        done
+        reparo "tentando instalar de novo"
+    done
     exit 1
 fi
 
@@ -192,6 +351,8 @@ for deb in "$@"; do
     fi
     copias+=("$destino")
 done
+conferir_computador
+snapshot_antes $#
 pendentes_dpkg && { terminar_pendentes || true; }
 apt-get install -y -q --no-install-recommends --no-remove "${TRAVA[@]}" "${copias[@]}" </dev/null
 rm -f "${copias[@]}"

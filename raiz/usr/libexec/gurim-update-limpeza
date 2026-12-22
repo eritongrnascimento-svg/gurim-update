@@ -31,7 +31,8 @@ import time
 
 ENV = {**os.environ, "LC_ALL": "C.UTF-8", "DEBIAN_FRONTEND": "noninteractive"}
 PROTEGIDOS = "/usr/share/gurim/update/protegidos.txt"
-PADRAO_AUTO = ("orfaos", "residuos", "cache-apt", "registros", "temporarios", "falhas")
+# Sem perguntar, só o que é descartável. Programas e configurações só saem quando a pessoa marca na aba Limpeza.
+PADRAO_AUTO = ("cache-apt", "registros", "temporarios", "falhas")
 PADROES_PROTEGIDOS = re.compile(
     r"^(gurim-.*|lume-store|linux-(generic|image-generic|headers-generic|firmware|signed-.*generic.*)"
     r"|plasma-.*|kwin-.*|sddm.*|grub.*|shim.*|efibootmgr|systemd.*|libsystemd.*|udev|apt|dpkg|python3|"
@@ -255,11 +256,11 @@ def plano(raiz="/"):
     cats.append({"id": "orfaos", "titulo": "Dependências que não são mais usadas",
                  "descricao": "Pacotes instalados como dependência de algo que já saiu (apt autoremove). "
                               "Kernel em uso, driver da placa e pacotes do Gurim ficam protegidos.",
-                 "itens": livres, "presos": presos, "bytes": tamanho_pacotes(livres), "padrao": True})
+                 "itens": livres, "presos": presos, "bytes": tamanho_pacotes(livres), "padrao": False})
     rc = residuos()
     cats.append({"id": "residuos", "titulo": "Restos de programas removidos",
                  "descricao": "Configurações que ficaram de pacotes que você já tirou.",
-                 "itens": rc, "bytes": 0, "padrao": True})
+                 "itens": rc, "bytes": 0, "padrao": False})
     debs = debs_baixados(raiz)
     cats.append({"id": "cache-apt", "titulo": "Pacotes baixados de atualizações",
                  "descricao": "Arquivos .deb que já foram instalados e ficaram guardados.",
@@ -373,6 +374,11 @@ def principal(args):
     if args[0] == "plano":
         print(json.dumps(plano(), ensure_ascii=False))
         return 0
+    if subprocess.run(["dpkg-query", "-W", "-f=${db:Status-Status}", "dpkg"], capture_output=True, text=True,
+                      env=ENV).stdout != "installed":
+        print("erro: o registro dos programas está danificado; recupere na aba Atualizações antes de limpar",
+              file=sys.stderr)
+        return 1
     if args[0] == "lote":
         validos = {"orfaos", "residuos", "cache-apt", "flatpak", "registros", "temporarios", "falhas"}
         ids = [x for x in args[1:] if x in validos]

@@ -1,0 +1,383 @@
+#!/usr/bin/python3 -I
+"""Gurim Update — snapshots do sistema (roda como root, via pkexec).
+
+  gurim-update-snapshots criar [DESCRIÇÃO]        guarda o sistema como está agora
+  gurim-update-snapshots antes [DESCRIÇÃO]        o mesmo, automático, antes de atualizar (se estiver ligado)
+  gurim-update-snapshots apagar ID                apaga UM snapshot ou cópia anterior
+  gurim-update-snapshots config automatico sim|nao
+  gurim-update-snapshots config limite N          0 = guardar todos (padrão); N = manter só os N automáticos mais novos
+  gurim-update-snapshots indice                   refaz /run/gurim-snapshots.json, que a janela lê sem senha
+  gurim-update-snapshots listar
+
+Restaurar é com o gurim-atualizar-sistema --restaurar ID, que também cuida do GRUB e do initramfs.
+
+Onde ficam (fora do sistema em uso, para valer também depois de uma troca de versão):
+  Btrfs  @gurim-snapshots/ID/sistema, no topo do disco: subvolume somente leitura do @
+  EXT4   /.gurim-snapshots/ID/sistema: cópia de /usr /etc /var /opt /boot; o que não mudou desde o snapshot
+         anterior é o mesmo arquivo no disco (hardlink entre snapshots, nunca com o sistema em uso)
+A pasta pessoal (/home), Flatpaks, contêineres e máquinas virtuais do EXT4 não entram e não são alterados.
+Nada é apagado sozinho, a não ser os automáticos além do limite que a pessoa tiver escolhido.
+"""
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+BASE = "/run/gurim-atualizar"           # a mesma trava do gurim-atualizar-sistema
+INDICE = "/run/gurim-snapshots.json"
+CONFIG = "/etc/gurim/snapshots.json"
+PASTA_BTRFS, PASTA_EXT4 = "@gurim-snapshots", "/.gurim-snapshots"
+DIRS = ("usr", "etc", "var", "opt", "boot")
+FORA = ("var/lib/flatpak", "var/lib/docker", "var/lib/containers", "var/lib/libvirt",
+        "var/cache/apt/archives/*", "var/tmp/*")
+RE_ID = re.compile(r"\d{8}-\d{6}")
+RE_BTRFS = re.compile(r"@(antes|desfeito|falhou)-(?:[A-Za-z0-9.+~-]*-)?(\d{8}-\d{4})")
+RE_EXT4 = re.compile(r"\.gurim-anterior-(\d{9,11})")
+TEXTOS = {"antes": "Sistema de antes da última troca", "desfeito": "Sistema que estava em uso antes de voltar",
+          "falhou": "Atualização que não terminou"}
+REPETIR = 600                           # segundos: atualizações seguidas usam o mesmo snapshot automático
+GB = 1 << 30
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C.UTF-8"}
+
+
+class Falha(Exception):
+    pass
+
+
+def falar(texto):
+    print("gurim-snapshot: " + texto, flush=True)
+
+
+def rodar(*cmd, ok=(0,)):
+    r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", env=ENV, stdin=subprocess.DEVNULL)
+    if r.returncode not in ok:
+        linhas = (r.stderr or r.stdout).strip().splitlines()
+        # a última linha do rsync só diz "veja os erros anteriores": a causa está na primeira
+        util = linhas[0] if linhas and "see previous errors" in linhas[-1] else linhas[-1] if linhas else r.returncode
+        raise Falha(f"{os.path.basename(cmd[0])}: {util}")
+    return r.stdout
+
+
+def achar(coluna):
+    return rodar("findmnt", "-n", "-o", coluna, "/").splitlines()[0].strip()
+
+
+def ler_config(fs):
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        d = {}
+    d = d if isinstance(d, dict) else {}
+    lim = d.get("limite")
+    # No EXT4 cada snapshot é uma cópia que leva minutos: só fica automático se a pessoa ligar.
+    return {"automatico": d["automatico"] if isinstance(d.get("automatico"), bool) else fs == "btrfs",
+            "limite": lim if type(lim) is int and 0 <= lim <= 50 else 0}
+
+
+def gravar(caminho, dados, modo=0o644):
+    os.makedirs(os.path.dirname(caminho), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(caminho), prefix=".gurim-snap-")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(dados, f, ensure_ascii=False, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, modo)
+    os.replace(tmp, caminho)
+
+
+def versao(raiz):
+    try:
+        with open(os.path.join(raiz, "usr/lib/os-release"), encoding="utf-8", errors="replace") as f:
+            m = re.search(r'^VERSION="?([^"\s]+)', f.read(65536), re.M)
+    except OSError:
+        m = None
+    return m.group(1) if m else "?"
+
+
+def instante(texto, formato):
+    try:
+        return int(time.mktime(time.strptime(texto, formato)))
+    except (ValueError, OverflowError):
+        return 0
+
+
+class Disco:
+    """O disco do sistema em uso. No Btrfs, monta o topo só para este processo (nada fica montado depois)."""
+
+    def __init__(self):
+        self.motivo, self.topo, self.pasta = "", None, None
+        self.fs = achar("FSTYPE")
+        with open("/proc/cmdline", encoding="utf-8") as f:
+            vivo = "boot=casper" in f.read().split()
+        if vivo:
+            self.motivo = "este é o sistema do pendrive; os snapshots são do sistema instalado"
+        elif self.fs == "btrfs":
+            self._btrfs()
+        elif self.fs == "ext4":
+            self.pasta = PASTA_EXT4
+            sep = [d for d in DIRS if os.path.islink("/" + d) or os.path.ismount("/" + d)]
+            if sep:
+                self.motivo = "/" + sep[0] + " fica em outra partição"
+            elif os.path.lexists("/.gurim-ext4"):
+                self.motivo = "há uma troca de sistema preparada; reinicie o computador antes"
+        else:
+            self.motivo = f"os snapshots precisam de Btrfs ou EXT4, e o sistema está em {self.fs}"
+
+    def _btrfs(self):
+        if not shutil.which("btrfs", path=ENV["PATH"]):
+            self.motivo = "falta o programa btrfs (pacote btrfs-progs)"
+            return
+        os.unshare(os.CLONE_NEWNS)
+        rodar("mount", "--make-rprivate", "/")
+        dev = achar("SOURCE").split("[")[0]
+        self.topo = tempfile.mkdtemp(prefix="gurim-snap-", dir="/run")
+        rodar("mount", "-t", "btrfs", "-o", "subvolid=5", dev, self.topo)
+        self.pasta = os.path.join(self.topo, PASTA_BTRFS)
+        if achar("FSROOT") != "/@":
+            self.motivo = "há uma troca de sistema feita; reinicie o computador antes"
+
+    def fechar(self):
+        if self.topo:
+            subprocess.run(["umount", self.topo], env=ENV, capture_output=True)
+            try:
+                os.rmdir(self.topo)
+            except OSError:
+                pass
+
+    # ------------------------------------------------------------ lista
+    def lista(self):
+        if not self.pasta:
+            return []
+        itens = self._snapshots() + self._copias()
+        return sorted(itens, key=lambda i: (i["criado"], i["id"]), reverse=True)
+
+    def _snapshots(self):
+        try:
+            nomes = os.listdir(self.pasta)
+        except FileNotFoundError:
+            return []
+        itens = []
+        for n in nomes:
+            raiz = os.path.join(self.pasta, n, "sistema")
+            if not RE_ID.fullmatch(n) or not os.path.isdir(raiz):
+                continue
+            try:
+                with open(os.path.join(self.pasta, n, "info.json"), encoding="utf-8") as f:
+                    info = json.load(f)
+            except (OSError, ValueError):
+                info = {}
+            info = info if isinstance(info, dict) else {}
+            quando = info.get("criado")
+            itens.append({"id": n, "tipo": "automatico" if info.get("tipo") == "automatico" else "manual",
+                          "criado": quando if type(quando) is int else instante(n, "%Y%m%d-%H%M%S"),
+                          "versao": versao(raiz), "descricao": str(info.get("descricao") or "")[:120],
+                          "restaura": True})
+        return itens
+
+    def _copias(self):
+        base, itens = self.topo or "/", []
+        for n in os.listdir(base):
+            m = (RE_BTRFS if self.topo else RE_EXT4).fullmatch(n)
+            raiz = os.path.join(base, n)
+            if not m or os.path.islink(raiz) or not os.path.isdir(raiz):
+                continue
+            tipo, quando = (m.group(1), instante(m.group(2), "%Y%m%d-%H%M")) if self.topo else ("antes", int(m.group(1)))
+            itens.append({"id": n, "tipo": "copia", "criado": quando, "versao": versao(raiz),
+                          "descricao": TEXTOS[tipo], "restaura": tipo != "falhou"})
+        return itens
+
+    def dados(self):
+        s = os.statvfs("/")
+        return {"fs": self.fs, "motivo": self.motivo, "livre": s.f_bavail * s.f_frsize, "total": s.f_blocks * s.f_frsize,
+                "gerado": int(time.time()), "lista": self.lista(), **ler_config(self.fs)}
+
+    def indice(self):
+        gravar(INDICE, self.dados())
+
+    # ------------------------------------------------------------ criar
+    def criar(self, tipo, descricao):
+        if self.motivo:
+            raise Falha(self.motivo)
+        s = os.statvfs("/")
+        livre, total = s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize
+        if livre < max(3 * GB, total // 20):
+            raise Falha(f"pouco espaço livre ({livre / GB:.1f} GB). Apague um snapshot antigo ou libere espaço")
+        os.makedirs(self.pasta, mode=0o700, exist_ok=True)
+        if os.path.islink(self.pasta) or os.stat(self.pasta).st_uid:
+            raise Falha(f"{self.pasta} não é do sistema")
+        os.chmod(self.pasta, 0o700)
+        for n in os.listdir(self.pasta):       # sobra de uma criação que não terminou: nunca foi um snapshot
+            if n.endswith(".parcial") and RE_ID.fullmatch(n[:-8]):
+                self._tirar_snapshot(n)
+        ident = time.strftime("%Y%m%d-%H%M%S")
+        final = os.path.join(self.pasta, ident)
+        if os.path.lexists(final):
+            raise Falha("já existe um snapshot deste instante; tente de novo")
+        parcial = final + ".parcial"
+        os.mkdir(parcial, 0o700)
+        try:
+            if self.topo:
+                self._fotografar(parcial + "/sistema")
+            else:
+                self._copiar(parcial + "/sistema", livre)
+            gravar(parcial + "/info.json", {"tipo": tipo, "criado": int(time.time()), "descricao": descricao}, 0o600)
+            os.sync()
+            os.rename(parcial, final)
+        except BaseException:
+            self._tirar_snapshot(ident + ".parcial")
+            raise
+        return ident
+
+    def _fotografar(self, destino):
+        try:
+            rodar("btrfs", "subvolume", "snapshot", "-r", os.path.join(self.topo, "@"), destino)
+        except Falha as e:
+            if "busy" in str(e).lower():
+                raise Falha("há um arquivo de troca (swap) ligado dentro do sistema, e o Btrfs não deixa "
+                            "criar o snapshot") from e
+            raise
+
+    def _copiar(self, destino, livre):
+        os.mkdir(destino, 0o755)
+        base = next((i["id"] for i in self.lista() if i["tipo"] != "copia"), None)
+        cmd = ["rsync", "-aHAXx", "--numeric-ids", *(f"--exclude=/{f}" for f in FORA)]
+        if base:
+            cmd.append(f"--link-dest={self.pasta}/{base}/sistema")
+        origens = [f"/{d}" for d in DIRS]
+        # 24 = arquivos que sumiram durante a leitura (registros, temporários): normal com o sistema ligado
+        # o ensaio vai sem -X: o rsync 3.5 tenta ler os atributos no destino que ainda não existe e acusa erro
+        # (código 23) sempre que há --link-dest; é só para somar tamanhos, a cópia abaixo leva tudo
+        ensaio = ["-aHAx" if x == "-aHAXx" else x for x in cmd]
+        m = re.search(r"Total transferred file size: ([\d,.]+)",
+                      rodar(*ensaio, "--dry-run", "--stats", "--no-human-readable", *origens, destino, ok=(0, 24)))
+        if not m:
+            raise Falha("não consegui calcular o tamanho da cópia")
+        novo = int(re.sub(r"\D", "", m.group(1)))
+        if livre < novo + 3 * GB:
+            raise Falha(f"a cópia precisa de {novo / GB:.1f} GB e mais 3 GB de folga, e há {livre / GB:.1f} GB livres")
+        falar(f"copiando {novo / GB:.1f} GB (alguns minutos)")
+        rodar(*cmd, *origens, destino, ok=(0, 24))
+        if not all(os.path.isdir(f"{destino}/{d}") for d in DIRS) or versao(destino) == "?":
+            raise Falha("a cópia ficou incompleta")
+
+    # ------------------------------------------------------------ apagar
+    def _tirar_snapshot(self, nome):
+        """Só para nomes ID.parcial dentro da pasta de snapshots."""
+        if not (nome.endswith(".parcial") and RE_ID.fullmatch(nome[:-8])):
+            raise Falha("nome inesperado: " + nome)
+        pasta = os.path.join(self.pasta, nome)
+        if self.topo and os.path.isdir(pasta + "/sistema"):
+            rodar("btrfs", "subvolume", "delete", "-R", pasta + "/sistema")
+        shutil.rmtree(pasta)
+
+    def apagar(self, ident):
+        item = next((i for i in self.lista() if i["id"] == ident), None)
+        if not item:
+            raise Falha("esse snapshot não existe mais")
+        if self.motivo:
+            raise Falha(self.motivo)
+        if item["tipo"] != "copia":
+            # sai da lista antes: se faltar energia no meio, um snapshot pela metade não é oferecido para restaurar
+            os.rename(os.path.join(self.pasta, ident), os.path.join(self.pasta, ident + ".parcial"))
+            self._tirar_snapshot(ident + ".parcial")
+        elif self.topo:
+            rodar("btrfs", "subvolume", "delete", "-R", os.path.join(self.topo, ident))
+        else:
+            pasta = "/" + ident
+            with open("/proc/self/mountinfo", encoding="utf-8") as f:
+                if any(l.split()[4].startswith(pasta) for l in f):
+                    raise Falha("há algo montado nessa cópia")
+            shutil.rmtree(pasta)
+
+    def aplicar_limite(self):
+        limite = ler_config(self.fs)["limite"]
+        if limite:
+            for i in [i for i in self.lista() if i["tipo"] == "automatico"][limite:]:
+                self.apagar(i["id"])
+                falar("apagado o automático mais antigo, pelo limite que você escolheu: " + i["id"])
+
+
+def descricao_limpa(partes):
+    return " ".join("".join(c if c.isprintable() else " " for c in " ".join(partes)).split())[:120]
+
+
+def antes(disco, resto):
+    if not ler_config(disco.fs)["automatico"]:
+        return
+    recente = next((i for i in disco.lista() if i["tipo"] == "automatico"), None)
+    if recente and 0 <= time.time() - recente["criado"] < REPETIR:
+        falar("já há um snapshot automático de poucos minutos atrás: " + recente["id"])
+        return
+    falar("guardando o sistema antes de mudar")
+    falar("snapshot criado: " + disco.criar("automatico", descricao_limpa(resto) or "Antes de atualizar"))
+    disco.aplicar_limite()
+
+
+def configurar(disco, nome, valor):
+    cfg = ler_config(disco.fs)
+    if nome == "automatico" and valor in ("sim", "nao"):
+        cfg["automatico"] = valor == "sim"
+    elif nome == "limite" and re.fullmatch(r"[0-9]{1,2}", valor) and int(valor) <= 50:
+        cfg["limite"] = int(valor)
+    else:
+        raise Falha("opção inválida")
+    gravar(CONFIG, cfg)
+    falar("opção guardada")
+
+
+def main(args):
+    acao, resto = (args[0], args[1:]) if args else ("", [])
+    if acao not in ("criar", "antes", "apagar", "config", "indice", "listar") or \
+            (acao == "apagar" and len(resto) != 1) or (acao == "config" and len(resto) != 2):
+        print(__doc__, file=sys.stderr)
+        return 2
+    if os.geteuid():
+        print("precisa rodar como root (pkexec)", file=sys.stderr)
+        return 2
+    os.umask(0o022)
+    if acao not in ("indice", "listar"):
+        os.makedirs(BASE, exist_ok=True)
+        trava = open(BASE + "/operacao.lock", "a")   # vale até o fim do processo
+        try:
+            fcntl.flock(trava, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            falar("erro: já há uma troca de sistema ou um snapshot em andamento")
+            return 1
+    disco = None
+    try:
+        disco = Disco()
+        if acao == "listar":
+            print(json.dumps(disco.dados(), ensure_ascii=False, indent=1))
+            return 0
+        if acao == "criar":
+            falar("snapshot criado: " + disco.criar("manual", descricao_limpa(resto) or "Criado por você"))
+        elif acao == "antes":
+            antes(disco, resto)
+        elif acao == "apagar":
+            disco.apagar(resto[0])
+            falar("apagado: " + resto[0])
+        elif acao == "config":
+            configurar(disco, *resto)
+        disco.indice()
+        return 0
+    except (Falha, OSError) as e:
+        falar(f"erro: {e}")
+        if disco and acao != "listar":
+            try:
+                disco.indice()
+            except (Falha, OSError):
+                pass
+        return 1
+    finally:
+        if disco:
+            disco.fechar()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

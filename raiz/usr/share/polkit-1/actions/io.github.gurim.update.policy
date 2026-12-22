@@ -68,4 +68,17 @@
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/gurim-update-limpeza</annotate>
   </action>
+  <action id="io.github.gurim.update.snapshots">
+    <description>Create and delete system snapshots</description>
+    <description xml:lang="pt_BR">Criar e apagar snapshots do sistema</description>
+    <message>Authentication is required to change the system snapshots</message>
+    <message xml:lang="pt_BR">O Gurim Update precisa da sua senha para mexer nos snapshots do sistema</message>
+    <icon_name>gurim-logo</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/gurim-update-snapshots</annotate>
+  </action>
 </policyconfig>

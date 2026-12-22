@@ -1,3 +1,27 @@
+gurim-update (1.6.0) stable; urgency=medium
+
+  * Diagnose failed upgrades, apply the safe repairs and retry; explain the
+    remaining ones with one action per solution.
+  * Check disks, permissions and the dpkg database before changing anything;
+    never report success when the dpkg database is unreadable.
+  * Always show a plain-language summary before installing.
+  * Add system snapshots (Btrfs and EXT4): create, list, restore and delete
+    one by one, plus an automatic one before updates.
+  * Never delete snapshots unless the user asks or chooses a limit.
+  * Refuse package removals that the driver plan did not show.
+
+ -- Gurim OS <contato@gurimos.cloud>  Tue, 22 Dec 2026 00:10:00 -0300
+
+gurim-update (1.5.7) stable; urgency=high
+
+  * Keep user configuration, data and installed programs when the system
+    version is upgraded; restore what earlier upgrades left behind.
+  * Never remove configuration, programs or previous system copies without
+    asking; recover safely from an interrupted upgrade.
+  * Stop before touching the system when the root file system is read-only.
+
+ -- Gurim OS <contato@gurimos.cloud>  Mon, 21 Dec 2026 22:47:34 -0300
+
 gurim-update (1.5.6) stable; urgency=medium
 
   * Check the PackageKit refresh result and report failures before showing the

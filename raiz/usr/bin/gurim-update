@@ -37,7 +37,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSAO = "1.5.6"
+VERSAO = "1.6.0"
 # Instalado (.deb ou Gurim OS): tudo em /usr. Portátil (AppImage ou executável): tudo ao lado deste arquivo,
 # em <pasta>/usr; as partes que rodam como root vão para ~/.cache, porque o root não lê dentro do AppImage.
 RAIZ_APP = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -47,7 +47,8 @@ CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cac
 
 AJUDANTES = ("share/gurim/update/apps.json", "libexec/gurim-update-instalar", "sbin/gurim-atualizar-sistema",
              "libexec/gurim-update-fontes", "libexec/gurim-update-drivers",
-             "libexec/gurim-update-inicializacao", "libexec/gurim-update-limpeza")
+             "libexec/gurim-update-inicializacao", "libexec/gurim-update-limpeza",
+             "libexec/gurim-update-snapshots")
 
 
 def _ajudantes():
@@ -62,8 +63,8 @@ def _ajudantes():
     return tuple(os.path.join(destino, rel) for rel in AJUDANTES)
 
 
-LISTA, AJUDANTE, ATUALIZAR_SISTEMA, AJUDANTE_FONTES, AJUDANTE_DRIVERS, _AJUDANTE_INICIO, AJUDANTE_LIMPEZA = \
-    _ajudantes()
+LISTA, AJUDANTE, ATUALIZAR_SISTEMA, AJUDANTE_FONTES, AJUDANTE_DRIVERS, _AJUDANTE_INICIO, AJUDANTE_LIMPEZA, \
+    AJUDANTE_SNAPSHOTS = _ajudantes()
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # Etapas do gurim-atualizar-sistema ("==> texto") e onde a barra fica em cada uma.
 # A cópia (rsync) anda de 12% a 70% pela porcentagem que o próprio rsync mostra.
@@ -84,6 +85,17 @@ API = "https://api.github.com/repos/{}/releases/latest"
 AGENTE = {"User-Agent": "gurim-update", "Accept": "application/vnd.github+json"}
 AMARELO, COBALTO = "#F6B800", "#1F3F8F"
 ENV_C = {**os.environ, "LC_ALL": "C"}
+
+
+def modulo(nome):
+    """Módulo do Gurim Update (a cópia que veio com esta versão primeiro)."""
+    import importlib
+    for pasta in ("/usr/lib/gurim", os.path.join(RAIZ_APP, "lib/gurim"), os.path.join(RAIZ_APP, "lib/gurim-update")):
+        if os.path.isdir(pasta):
+            if pasta in sys.path:
+                sys.path.remove(pasta)
+            sys.path.insert(0, pasta)
+    return importlib.import_module(nome)
 
 # ------------------------------------------------------------------ grupos e riscos
 # (id, nome, risco, padrões dos pacotes, o que muda / o que pode dar errado)
@@ -154,7 +166,7 @@ def apt_simular(*args):
     'fase': [nomes segurados pela liberação gradual do Ubuntu]}."""
     r = subprocess.run(["apt-get", "-s", "-q", "-o", "Debug::NoLocking=1", *args],
                        capture_output=True, text=True, env=ENV_C)
-    res = {"inst": [], "remv": [], "fase": [], "erro": None}
+    res = {"inst": [], "remv": [], "fase": [], "erro": None, "detalhe": r.stdout[-20000:] + r.stderr}
     dentro = False
     for linha in r.stdout.splitlines():
         m = re.match(r"^Inst (\S+) (?:\[(\S+)\] )?\((\S+)", linha)
@@ -171,7 +183,7 @@ def apt_simular(*args):
             res["fase"] += [p.split(":")[0] for p in linha.split()]
         else:
             dentro = False
-    if r.returncode and not res["inst"]:
+    if r.returncode:
         res["erro"] = (r.stderr.strip().splitlines() or ["falha ao consultar o apt"])[-1]
     return res
 
@@ -360,6 +372,17 @@ def ler_pendentes():
             and EQUIVALENTES_FLATPAK.get(p) not in flatpaks]
 
 
+def ficou_para_tras(log="/var/log/gurim-atualizar.log", marca="/var/lib/gurim/configuracoes-preservadas"):
+    """A última troca de versão foi feita por um Gurim Update até a 1.4.4, que só trazia uma lista fixa de pastas"""
+    if os.path.exists(marca):
+        return False
+    try:
+        with open(log, encoding="utf-8", errors="replace") as f:
+            return any("pronto. Reinicie" in l or "Trocando o sistema" in l for l in f)
+    except OSError:
+        return False
+
+
 def carregar_apps():
     try:
         with open(LISTA, encoding="utf-8") as f:
@@ -456,7 +479,7 @@ def levantar(atualizar_listas=False):
         if app.get("atualizar"):
             grupos["gurim"]["itens"].append((app["nome"], app["instalada"], app["disponivel"], app))
     return {"grupos": [grupos[g[0]] for g in GRUPOS if grupos[g[0]]["itens"]],
-            "remover": sim["remv"], "fase": sorted(set(sim["fase"])), "erro": sim["erro"],
+            "remover": sim["remv"], "fase": sorted(set(sim["fase"])), "erro": sim["erro"], "detalhe": sim["detalhe"],
             "aviso_listas": aviso_listas, "idade_listas": apt_listas_idade(), "ota": levantar_ota()}
 
 
@@ -497,19 +520,74 @@ def tamanho_download(pacotes):
     return total
 
 
+def espaco_extra(mudancas):
+    """Bytes a mais (ou a menos) no disco depois de instalar, pelo Installed-Size de cada pacote."""
+    nomes = [i[0] for lista in mudancas.values() for i in lista]
+    if not nomes:
+        return 0
+    depois, nome = {}, ""
+    r = subprocess.run(["apt-cache", "show", "--no-all-versions", *nomes], capture_output=True, text=True, env=ENV_C)
+    for linha in r.stdout.splitlines():
+        if linha.startswith("Package: "):
+            nome = linha[9:].strip()
+        elif linha.startswith("Installed-Size: ") and linha[16:].strip().isdigit():
+            depois.setdefault(nome, int(linha[16:]))
+    r = subprocess.run(["dpkg-query", "-W", "-f=${db:Status-Status}|${Package}|${Installed-Size}\\n", *nomes],
+                       capture_output=True, text=True, env=ENV_C)
+    antes = 0
+    for linha in r.stdout.splitlines():
+        estado, nome, tam = (linha.split("|") + ["", ""])[:3]
+        if estado == "installed" and nome in depois and tam.isdigit():
+            antes += int(tam)
+    return (sum(depois.values()) - antes) * 1024
+
+
+def _so_apt(g):
+    return g["id"] not in ("flatpak", "gurim")
+
+
+def _simular(grupos_sel):
+    apt = sorted({i[0] for g in grupos_sel if _so_apt(g) for i in g["itens"]})
+    return apt, (apt_simular("install", *opcoes_apt(apt), *apt) if apt else
+                 {"inst": [], "remv": [], "erro": None, "detalhe": ""})
+
+
 def simular_selecao(grupos_sel):
-    """O que a instalação da seleção faria de verdade, sem instalar nada (sem root).
-    Devolve {'apt': [nomes pedidos], 'mudancas': {grupo: [(nome, antiga, nova)]}, 'fora': [(nome, grupo)],
-    'remover': [...], 'download': bytes, 'flatpak': [...], 'gurim': [...], 'erro': ...}."""
-    apt = sorted({i[0] for g in grupos_sel if g["id"] not in ("flatpak", "gurim") for i in g["itens"]})
-    res = {"apt": apt, "mudancas": {}, "fora": [], "remover": [], "download": 0, "erro": None,
+    """O que a instalação da seleção faria de verdade, sem instalar nada (sem root). Se um grupo não pode ser
+    atualizado agora (dependência que falta, exigiria remover algo), ele fica de fora sozinho e o resto segue.
+    Devolve {'grupos': os que vão, 'deixados': [nomes dos que ficaram], 'apt': [nomes pedidos],
+    'mudancas': {grupo: [(nome, antiga, nova)]}, 'fora': [(nome, grupo)], 'remover': [...], 'download': bytes,
+    'espaco': bytes, 'livre': bytes, 'flatpak': [...], 'gurim': [...], 'problemas': [impedem], 'avisos': [...], 'erro'}."""
+    R, saude = modulo("gurim_reparo"), modulo("gurim_saude").verificar()
+    apt, sim = _simular(grupos_sel)
+    deixados = []
+    if (sim["erro"] or sim["remv"]) and sum(1 for g in grupos_sel if _so_apt(g)) > 1:
+        # junta um grupo de cada vez, do menor risco para o maior; o que não fecha fica de fora
+        ordem = {"baixo": 0, "medio": 1, "alto": 2}
+        vao = [g for g in grupos_sel if not _so_apt(g)]
+        for g in sorted((g for g in grupos_sel if _so_apt(g)), key=lambda g: ordem[g["risco"]]):
+            _apt, tentativa = _simular([*vao, g])
+            if tentativa["erro"] or tentativa["remv"]:
+                deixados.append(g)
+            else:
+                vao.append(g)
+        if any(_so_apt(g) for g in vao):
+            grupos_sel = [g for g in grupos_sel if g in vao]
+            apt, sim = _simular(grupos_sel)
+        else:
+            deixados = []   # nenhum passa: a causa é geral e aparece como problema
+    res = {"grupos": grupos_sel, "deixados": [g["nome"] for g in deixados], "apt": apt, "mudancas": {}, "fora": [],
+           "remover": sim["remv"], "download": 0, "espaco": 0, "livre": None, "erro": sim["erro"],
+           "nomes": {g[0]: g[1] for g in GRUPOS},
+           "problemas": [R.problema_do_disco(a) for a in saude if a["nivel"] == "impede"],
+           "avisos": [a for a in saude if a["nivel"] != "impede"],
            "flatpak": [i for g in grupos_sel if g["id"] == "flatpak" for i in g["itens"]],
            "gurim": [i for g in grupos_sel if g["id"] == "gurim" for i in g["itens"]]}
+    if sim["erro"] or sim["remv"]:
+        res["problemas"] += R.diagnosticar(sim["detalhe"] + ("\nE: Packages need to be removed but remove is disabled."
+                                                            if sim["remv"] else ""))
     if not apt:
         return res
-    sim = apt_simular("install", *opcoes_apt(apt), *apt)
-    res["erro"] = sim["erro"]
-    res["remover"] = sim["remv"]
     escolhidos = {g["id"] for g in grupos_sel}
     for nome, antiga, nova in sim["inst"]:
         gid = grupo_do_pacote(nome)
@@ -517,7 +595,18 @@ def simular_selecao(grupos_sel):
         if nome not in apt and gid not in escolhidos:
             res["fora"].append((nome, gid))
     res["download"] = tamanho_download(apt)
+    res["espaco"] = espaco_extra(res["mudancas"])
+    try:
+        disco = os.statvfs("/var/cache/apt")
+        res["livre"] = disco.f_bavail * disco.f_frsize
+    except OSError:
+        pass
     return res
+
+
+def explicar(res):
+    S = modulo("gurim_simulacao")
+    return S.explicar(res, S.contexto())
 
 
 def texto_simulacao(res):
@@ -549,104 +638,14 @@ def texto_simulacao(res):
                       ", ".join(f"{i[0]} {i[1]} → {i[2]}" for i in res["gurim"]))
     if not linhas:
         linhas.append("Nada selecionado.")
-    linhas.append("\nNada foi instalado: isto é só uma simulação.")
     return "\n".join(linhas)
 
 
 # ------------------------------------------------------------------ reparo de atualizações que falharam
-# O ajudante root já tenta sozinho (termina o que ficou pela metade e instala de novo); o que sobra é
-# reconhecido aqui pelo registro da tentativa, em inglês ou português, e vira uma explicação com as
-# ações de reparo. Ações: ("reparar", tipo, pacotes) roda o gurim-update-instalar --reparar; "pular"
-# tira os pacotes da próxima tentativa; "repetir" só tenta de novo.
-def _pacotes_citados(texto, padroes):
-    achados = []
-    for pad in padroes:
-        for m in re.finditer(pad, texto):
-            nome = m.group(1).split(":")[0]
-            if re.fullmatch(r"[a-z0-9][a-z0-9+.-]*", nome) and nome not in achados:
-                achados.append(nome)
-    return achados
-
-
+# O ajudante root já conserta sozinho o que é seguro e tenta de novo; o que sobra é reconhecido aqui pelo registro
+# da tentativa, com o mesmo catálogo (gurim_reparo.py), e vira uma explicação com botões.
 def diagnosticar(registro):
-    """Lista os problemas achados no registro de uma tentativa: dicts com id, titulo, texto, pacotes,
-    acoes [(rótulo, ação)] e consertado (o ajudante já resolveu sozinho)."""
-    t = registro
-    problemas = []
-
-    def add(pid, titulo, texto, acoes, pacotes=()):
-        if not any(p["id"] == pid for p in problemas):
-            problemas.append({"id": pid, "titulo": titulo, "texto": texto, "acoes": acoes,
-                              "pacotes": list(pacotes), "consertado": False})
-
-    scripts = _pacotes_citados(t, [r"(?:erro processando pacote|error processing package) ([^\s(]+) \(",
-                                   r"dpkg: (?:erro|error) [^\n]*?pacote ([^\s(]+)",
-                                   r"/var/lib/dpkg/info/([^\s/]+)\.(?:postinst|preinst|prerm|postrm)"])
-    stdout_fechado = re.search(r"echo: I/O error|couldn't close stdout|Bad file descriptor", t)
-    conflitos = _pacotes_citados(t, [r"(?:trying to overwrite|tentando sobrescrever) [^\n]*?(?:package|pacote) "
-                                     r"([^\s,]+)", r"Erro? processando o arquivo [^\n]*?/([a-z0-9][a-z0-9+.-]*)_"])
-    if re.search(r"trying to overwrite|tentando sobrescrever", t):
-        alvo = _pacotes_citados(t, [r"(?:processing archive|processando o arquivo) [^\n]*?/([a-z0-9][a-z0-9+.-]*)_"])
-        add("conflito", "Dois pacotes querem o mesmo arquivo",
-            "Um pacote novo traz um arquivo que já pertence a outro pacote instalado. Normalmente uma das "
-            "versões é corrigida em poucos dias. Dá para esperar (pular o pacote agora) ou deixar o novo "
-            "substituir o arquivo.",
-            [("Pular e atualizar o resto", ("pular",)),
-             ("Deixar substituir e tentar de novo", ("reparar", "sobrescrever", alvo or conflitos))],
-            alvo or conflitos)
-    if re.search(r"Could not get lock|Não foi possível obter (?:o )?(?:trava|lock)|is another process using it|"
-                 r"outro processo (?:está )?usando", t):
-        add("trava", "Outro instalador está usando o sistema de pacotes",
-            "Enquanto outro programa instala algo (Discover, Gurim Store, um apt no terminal ou a "
-            "atualização automática), o Gurim Update espera até 2 minutos e depois desiste. Feche o outro "
-            "instalador ou espere ele terminar e tente de novo.",
-            [("Tentar de novo", ("repetir",))])
-    if re.search(r"No space left on device|Sem espaço disponível|não há espaço|You don't have enough free space|"
-                 r"Você não tem espaço livre suficiente", t):
-        add("espaco", "Falta espaço no disco",
-            "A atualização precisa de espaço livre em /. Apague os downloads antigos do APT (não remove "
-            "nenhum programa) e, se ainda faltar, libere espaço na sua pasta pessoal ou apague cópias "
-            "antigas do sistema em \"Versão do sistema\".",
-            [("Apagar downloads antigos e tentar de novo", ("reparar", "cache", []))])
-    if re.search(r"Hash Sum mismatch|Soma de verificação|Falha ao buscar|Failed to fetch|Temporary failure resolving|"
-                 r"Falha temporária ao resolver|Could not resolve|Não foi possível resolver|Connection failed|"
-                 r"Conexão falhou|File has unexpected size|Arquivo tem tamanho inesperado", t):
-        add("download", "O download dos pacotes falhou",
-            "A internet caiu no meio, o espelho estava sendo atualizado ou um arquivo chegou corrompido. "
-            "Confira a conexão; o reparo apaga os downloads ruins e baixa as listas de novo. Se repetir, "
-            "troque o espelho na aba Fontes.",
-            [("Baixar de novo", ("reparar", "cache", []))])
-    if re.search(r"unmet dependencies|dependências desencontradas|held broken packages|pacotes quebrados "
-                 r"retidos|Unable to correct problems|Impossível corrigir problemas", t):
-        add("dependencias", "Dependências que não fecham",
-            "Algum pacote da seleção depende de uma versão que ainda não chegou ao repositório (comum logo "
-            "depois de uma atualização grande do Plasma ou do Ubuntu). O reparo tenta acertar sem remover "
-            "nada; se não der, atualize o resto e deixe esse grupo para daqui a alguns dias.",
-            [("Reparar dependências", ("reparar", "pendentes", [])), ("Pular e atualizar o resto", ("pular",))],
-            _pacotes_citados(t, [r"(?m)^\s*([a-z0-9][a-z0-9+.-]*) *: *(?:Depende|Depends)"]))
-    if re.search(r"dpkg was interrupted|dpkg foi interrompido|dpkg --configure -a", t) or scripts:
-        texto = ("A instalação de " + ", ".join(scripts) + " parou no meio" if scripts else
-                 "Uma instalação anterior parou no meio") + ": o pacote foi copiado, mas a etapa de configuração " \
-                "falhou. Enquanto isso não for terminado, nenhuma outra atualização passa."
-        if stdout_fechado:
-            texto += (" Neste caso a causa foi do próprio Gurim Update (a saída do instalador fechada), já "
-                      "corrigida: o reparo termina a configuração normalmente.")
-        else:
-            texto += " Se o reparo não resolver, reinstalar o pacote refaz os arquivos e os scripts dele."
-        acoes = [("Reparar e tentar de novo", ("reparar", "pendentes", []))]
-        if scripts:
-            acoes.append(("Reinstalar " + ", ".join(scripts), ("reparar", "reinstalar", scripts)))
-            acoes.append(("Pular e atualizar o resto", ("pular",)))
-        add("pendente", "Uma instalação ficou pela metade", texto, acoes, scripts)
-    if "gurim-reparo: consertado" in t:
-        for p in problemas:
-            p["consertado"] = True
-    if not problemas and re.search(r"^(?:E|Erro?):", t, re.M):
-        add("desconhecido", "O instalador parou com um erro",
-            "O Gurim Update não reconheceu este erro. O reparo geral termina pacotes pela metade e acerta "
-            "dependências sem remover nada; a mensagem completa está na aba Registro.",
-            [("Reparar e tentar de novo", ("reparar", "pendentes", [])), ("Ver o registro", ("registro",))])
-    return problemas
+    return modulo("gurim_reparo").diagnosticar(registro)
 
 
 def pacotes_pela_metade():
@@ -686,6 +685,13 @@ def listar():
     print(f"\n{total} atualização(ões); risco alto: {', '.join(altos) or 'nenhum'}")
 
 
+def simular_terminal():
+    """`gurim-update --simular`: a mesma explicação da janela para tudo o que há (não instala nada)."""
+    lev = levantar()
+    res = simular_selecao([g for g in lev["grupos"] if g["id"] != "integrados"])
+    print(modulo("gurim_simulacao").em_texto(explicar(res)))
+
+
 def instalar_terminal(nomes):
     """`gurim-update --instalar NOME...` (ou `--instalar-tudo`): instala sem abrir a janela, com os mesmos
     ajudantes, a mesma senha (polkit) e as mesmas travas da janela. Usado pela Ilha. Fala por linhas:
@@ -722,6 +728,10 @@ def instalar_terminal(nomes):
         falar(100, "Nada para atualizar")
         return 0
     sim = simular_selecao(escolhidos)
+    if sim["problemas"]:
+        return precisa_janela(sim["problemas"][0]["titulo"])
+    if sim["deixados"]:
+        return precisa_janela("não dá para atualizar agora: " + ", ".join(sim["deixados"]))
     if sim["erro"] or sim["remover"] or sim["fora"]:
         return precisa_janela(sim["erro"] or ("exigiria remover " + ", ".join(i[0] for i in sim["remover"]))
                               if (sim["erro"] or sim["remover"]) else "puxa pacotes de outros grupos")
@@ -853,6 +863,8 @@ def janela():
                border-radius: 14px; padding: 14px 16px; }
     .gu-card.marcado { border-color: alpha(@m_destaque, 0.65); background-color: alpha(@m_destaque, 0.07); }
     .gu-card.perigo { border-color: alpha(@m_perigo, 0.7); background-color: alpha(@m_perigo, 0.08); }
+    .gu-card.atencao { border-color: alpha(@m_aviso, 0.6); background-color: alpha(@m_aviso, 0.07); }
+    .gu-card.certo { border-color: alpha(@m_ok, 0.6); background-color: alpha(@m_ok, 0.08); }
     .gu-selo { font-size: 8.5pt; font-weight: 800; border-radius: 8px; padding: 2px 8px; }
     .gu-selo.alto { background-color: alpha(@m_perigo, 0.18); color: @m_perigo; }
     .gu-selo.medio { background-color: alpha(@m_aviso, 0.18); color: @m_aviso; }
@@ -966,6 +978,9 @@ def janela():
             import gurim_drivers_aba
             self.abas.append_page(rolavel(gurim_drivers_aba.AbaDrivers(self, AJUDANTE_DRIVERS)), Gtk.Label(label="Drivers"))
             self.abas.append_page(rolavel(gurim_drivers_aba.AbaKernels(self, AJUDANTE_DRIVERS)), Gtk.Label(label="Kernels"))
+            import gurim_snapshots_aba
+            self.abas.append_page(rolavel(gurim_snapshots_aba.AbaSnapshots(self, AJUDANTE_SNAPSHOTS)),
+                                  Gtk.Label(label="Snapshots"))
             import gurim_limpeza_aba
             self.limpeza = gurim_limpeza_aba.AbaLimpeza(self, AJUDANTE_LIMPEZA)
             self.abas.append_page(rolavel(self.limpeza), Gtk.Label(label="Limpeza"))
@@ -1001,6 +1016,7 @@ def janela():
                              ("Voltar para a versão estável (servidor do Gurim)…", self.voltar_ota),
                              ("Instalar uma versão nova (ISO), sem formatar…", self.nova_versao),
                              ("Voltar para a versão anterior", lambda: self.rodar_sistema(["--desfazer"])),
+                             ("Trazer de volta o que ficou na versão anterior", lambda: self.rodar_sistema(["--resgatar"])),
                              ("Reinstalar o que faltou depois da atualização", lambda: self.rodar_sistema(["--reinstalar"])),
                              ("Apagar as cópias antigas do sistema", lambda: self.rodar_sistema(["--limpar"]))):
                 it = Gtk.MenuItem(label=texto)
@@ -1012,8 +1028,8 @@ def janela():
             self.btn_instalar = botao("Instalar selecionadas", "gu-primario", self.instalar)
             self.btn_instalar.set_sensitive(False)
             linha.pack_end(self.btn_instalar, False, False, 0)
-            self.btn_simular = botao("Simular", "gu-secundario", self.simular)
-            self.btn_simular.set_tooltip_text("Mostra o que mudaria de verdade com a seleção, sem instalar nada")
+            self.btn_simular = botao("Ver o que vai mudar", "gu-secundario", self.simular)
+            self.btn_simular.set_tooltip_text("Explica o que muda com a seleção, sem instalar nada. O Gurim também faz isso sozinho antes de instalar")
             self.btn_simular.set_sensitive(False)
             linha.pack_end(self.btn_simular, False, False, 0)
             rodape.pack_start(linha, False, False, 0)
@@ -1025,6 +1041,10 @@ def janela():
             self.lev = None
             self.marcas = {}
             self.resposta = None
+            self.trabalhando = False    # instalando ou trocando de versão: fechar a janela só a esconde
+            self.escondida = False
+            self.vez_conferir = 0       # conferência automática: só a última seleção interessa
+            self.connect("delete-event", self.ao_fechar)
             self.show_all()
             self.procurar(True)
 
@@ -1125,6 +1145,22 @@ def janela():
             self.btn_procurar.set_sensitive(not sim)
             self.btn_instalar.set_sensitive(False)
 
+        def ao_fechar(self, *_):
+            """Fechar no meio não interrompe nada: a janela some e volta quando terminar ou precisar de resposta."""
+            if not self.trabalhando:
+                return False
+            if self.confirmar("A atualização ainda está em andamento",
+                              "Ela continua mesmo sem a janela. Quando terminar, ou se precisar de você, a janela volta. "
+                              "Não desligue o computador.", "Esconder a janela"):
+                self.escondida = True
+                self.hide()
+            return True
+
+        def voltar_a_mostrar(self):
+            if self.escondida:
+                self.escondida = False
+                self.present()
+
         def procurar(self, atualizar_listas):
             self.ocupado("Procurando atualizações (sistema, Flatpak e apps do Gurim)…")
             self.limpar()
@@ -1149,7 +1185,7 @@ def janela():
             total, altos = resumo(lev)
             c = self.conteudo
             c.pack_start(rotulo("ATUALIZAÇÕES", "gu-rotulo"), False, False, 0)
-            c.pack_start(rotulo(f"{total} atualização(ões) disponível(is)" if total else "Tudo em dia",
+            c.pack_start(rotulo((f"{total} atualizações disponíveis" if total > 1 else "1 atualização disponível") if total else "Tudo em dia",
                                 "gu-titulo"), False, False, 0)
             c.pack_start(rotulo("O Gurim nunca atualiza sozinho. Escolha o que instalar: o que pode quebrar "
                                 "a área de trabalho, o vídeo ou a partida do sistema vem desmarcado.",
@@ -1178,6 +1214,21 @@ def janela():
                 botoes.pack_start(botao("Não quero de volta", "gu-secundario", nao_quero), False, False, 0)
                 card.pack_start(botoes, False, False, 0)
                 c.pack_start(card, False, False, 4)
+            if ficou_para_tras():
+                card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+                card.get_style_context().add_class("gu-card")
+                card.get_style_context().add_class("marcado")
+                card.pack_start(rotulo("<b>Confira se algo ficou na versão anterior</b>", markup=True), False, False, 0)
+                card.pack_start(rotulo("Este computador trocou de versão com um Gurim Update antigo, que não trazia todas as "
+                                       "configurações (VPN, tarefas agendadas, bancos de dados) nem alguns programas. Eles "
+                                       "continuam na cópia do sistema anterior. O Gurim mostra o que achou antes de trazer, e "
+                                       "não troca o que você já refez. Não apague as cópias antigas antes disso.", "gu-sub"),
+                                False, False, 0)
+                botoes = Gtk.Box(spacing=8)
+                botoes.pack_start(botao("Conferir e trazer de volta", "gu-primario",
+                                        lambda: self.rodar_sistema(["--resgatar"])), False, False, 0)
+                card.pack_start(botoes, False, False, 0)
+                c.pack_start(card, False, False, 4)
             metade = pacotes_pela_metade()
             if metade:   # uma atualização anterior parou no meio: nenhuma outra passa até terminar
                 card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -1197,15 +1248,26 @@ def janela():
                                   False, False, 0)
                 card.pack_start(botoes, False, False, 0)
                 c.pack_start(card, False, False, 4)
+            for a in modulo("gurim_saude").verificar():   # disco travado, cheio, com erro, desconectado
+                c.pack_start(self.cartao_problema(modulo("gurim_reparo").problema_do_disco(a),
+                                                  a["nivel"] == "impede", a["nivel"] == "impede"), False, False, 4)
             if lev["erro"]:
-                c.pack_start(rotulo("Não foi possível consultar o sistema: " + lev["erro"], "gu-aviso"),
-                             False, False, 0)
+                achados = [] if metade else diagnosticar(lev.get("detalhe") or "E: " + lev["erro"])
+                for p in achados:
+                    c.pack_start(self.cartao_problema(p), False, False, 4)
+                if not achados:
+                    c.pack_start(rotulo("Não foi possível consultar o sistema: " + lev["erro"], "gu-aviso"),
+                                 False, False, 0)
             idade = lev.get("idade_listas")
             if lev.get("aviso_listas"):
                 idade_txt = (f" O índice local mais recente é de {int(idade // 3600)} h atrás."
                              if idade is not None else " Não foi possível determinar a idade do cache local.")
-                c.pack_start(rotulo(f"Não foi possível atualizar a lista de pacotes: "
-                                    f"{lev['aviso_listas']}. Usando os índices locais.{idade_txt}", "gu-aviso"),
+                achados = [p for p in diagnosticar(lev["aviso_listas"]) if p["id"] != "desconhecido"]
+                for p in achados:
+                    c.pack_start(self.cartao_problema(p, False), False, False, 4)
+                c.pack_start(rotulo("Mostrando a última lista de programas que o computador baixou." + idade_txt if achados
+                                    else f"Não foi possível atualizar a lista de pacotes: {lev['aviso_listas']}. Usando "
+                                         f"os índices locais.{idade_txt}", "gu-sub" if achados else "gu-aviso"),
                              False, False, 0)
             if lev["remover"]:
                 card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -1227,6 +1289,29 @@ def janela():
             c.show_all()
             self.btn_procurar.set_sensitive(True)
             self.contar()
+
+        def cartao_problema(self, p, grave=True, com_botoes=True, escolher=None):
+            """Um problema: o que houve, o que fazer e um botão para cada saída."""
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            card.get_style_context().add_class("gu-card")
+            card.get_style_context().add_class("perigo" if grave else "atencao")
+            card.pack_start(rotulo(f"<b>{esc(p['titulo'])}</b>", markup=True), False, False, 0)
+            card.pack_start(rotulo(p["texto"], "gu-sub"), False, False, 0)
+            if p["pacotes"]:
+                card.pack_start(rotulo(" ".join(p["pacotes"]), "gu-pacote"), False, False, 0)
+            if com_botoes and p["acoes"]:
+                botoes = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, column_spacing=8, row_spacing=8,
+                                     max_children_per_line=3, min_children_per_line=min(2, len(p["acoes"])),
+                                     halign=Gtk.Align.START)
+                for i, (texto, acao) in enumerate(p["acoes"]):
+                    if acao[0] == "pular" and not acao[1:]:
+                        acao = ("pular", p["pacotes"])
+                    if escolher is None and acao[0] == "repetir":   # na página inicial, tentar de novo é procurar
+                        acao = ("procurar",)
+                    botoes.add(botao(texto, "gu-primario" if i == 0 else "gu-secundario",
+                                     lambda a=acao: (escolher or self.reparar)(a)))
+                card.pack_start(botoes, False, False, 0)
+            return card
 
         def cartao_ota(self, sit):
             e = sit["atualizar"]
@@ -1310,7 +1395,7 @@ def janela():
             linha = Gtk.Box(spacing=8)
             linha.pack_start(exp, True, True, 0)
             if g["risco"] != "baixo" and g["id"] not in ("flatpak", "gurim"):
-                b = botao("Simular este grupo", "gu-secundario", lambda g=g: self.simular([g]))
+                b = botao("Conferir este grupo", "gu-secundario", lambda g=g: self.simular([g]))
                 b.set_tooltip_text("Mostra o que mudaria se este grupo fosse atualizado, sem instalar nada")
                 b.set_valign(Gtk.Align.START)
                 linha.pack_end(b, False, False, 0)
@@ -1335,7 +1420,10 @@ def janela():
             self.btn_instalar.set_sensitive(n > 0)
             self.btn_simular.set_sensitive(n > 0)
             if self.lev and resumo(self.lev)[0]:
-                self.status.set_text(f"{n} item(ns) selecionado(s)." if n else "Nada selecionado.")
+                self.status.set_text(f"{n} item(ns) selecionado(s). Conferindo…" if n else "Nada selecionado.")
+                self.vez_conferir += 1
+                if n and not self.trabalhando:
+                    GLib.timeout_add(900, self.conferir_sozinho, self.vez_conferir, sel, n)
             elif self.lev:
                 self.status.set_text("Sistema, Flatpak e apps do Gurim em dia.")
 
@@ -1350,70 +1438,122 @@ def janela():
             d.destroy()
             return r == Gtk.ResponseType.OK
 
-        def simular(self, grupos=None):
-            sel = grupos if grupos is not None else self.selecionados()
-            self.ocupado("Simulando a atualização da seleção (nada é instalado)…")
+        def conferir_sozinho(self, vez, sel, n):
+            """Sem ninguém pedir: confere a seleção e diz numa linha se dá para atualizar."""
+            if vez != self.vez_conferir or self.trabalhando:
+                return False
 
             def tarefa():
-                res = simular_selecao(sel)
-                GLib.idle_add(self.mostrar_simulacao, res)
+                try:
+                    linha = explicar(simular_selecao(sel))["resumo"]
+                except Exception as e:
+                    linha = f"não deu para conferir agora ({e})"
+
+                def mostrar():
+                    if vez == self.vez_conferir and not self.trabalhando:
+                        self.status.set_text(f"{n} item(ns) selecionado(s). {linha}")
+                GLib.idle_add(mostrar)
+            threading.Thread(target=tarefa, daemon=True).start()
+            return False
+
+        def simular(self, grupos=None):
+            """A explicação do que vai mudar. É a mesma tela para quem só quer ver e para quem vai instalar:
+            nada é instalado sem passar por ela."""
+            sel = grupos if grupos is not None else self.selecionados()
+            self.vez_conferir += 1
+            self.ocupado("Conferindo o que vai mudar (nada é instalado)…")
+
+            def tarefa():
+                try:
+                    res = simular_selecao(sel)
+                    GLib.idle_add(self.mostrar_simulacao, res, explicar(res))
+                except Exception as e:
+                    GLib.idle_add(self.erro, f"Não deu para conferir a atualização: {e}. Nada foi alterado.")
             threading.Thread(target=tarefa, daemon=True).start()
 
-        def mostrar_simulacao(self, res):
+        def mostrar_simulacao(self, res, e):
             self.btn_procurar.set_sensitive(True)
-            self.contar()
-            d = Gtk.Dialog(title="Simulação da atualização", transient_for=self, modal=True)
-            d.set_default_size(680, 520)
+            d = Gtk.Dialog(title="O que vai mudar", transient_for=self, modal=True)
+            d.set_default_size(720, 620)
             d.get_style_context().add_class("gu")
             d.get_style_context().add_class("opaco")
-            d.add_button("Fechar", Gtk.ResponseType.CLOSE)
+            escolha = {}
+
+            def escolher(acao):
+                escolha["acao"] = acao
+                d.response(Gtk.ResponseType.OK)
             area = d.get_content_area()
             area.set_spacing(10)
-            area.set_margin_start(18)
-            area.set_margin_end(18)
-            area.set_margin_top(14)
-            area.pack_start(rotulo("SIMULAÇÃO", "gu-rotulo"), False, False, 0)
-            area.pack_start(rotulo("O que mudaria com a seleção", "gu-titulo"), False, False, 0)
-            if res["remover"] or res["fora"]:
-                area.pack_start(rotulo("⚠ Veja os avisos no fim da lista antes de instalar.", "gu-aviso"),
-                                False, False, 0)
+            for m in ("start", "end", "top", "bottom"):
+                getattr(area, "set_margin_" + m)(18)
+            topo = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            topo.get_style_context().add_class("gu-card")
+            topo.get_style_context().add_class({"certo": "certo", "atencao": "atencao"}.get(e["situacao"], "perigo"))
+            sinal = {"certo": "✓", "atencao": "!"}.get(e["situacao"], "✗")
+            topo.pack_start(rotulo(f"{sinal}  {e['titulo']}", "gu-titulo"), False, False, 0)
+            topo.pack_start(rotulo(e["frase"], "gu-sub"), False, False, 0)
+            area.pack_start(topo, False, False, 0)
+            lista = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_end=10)
+            for p in e["problemas"]:
+                lista.pack_start(self.cartao_problema(p, escolher=escolher), False, False, 0)
+            if e["atencao"]:
+                card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+                card.get_style_context().add_class("gu-card")
+                card.get_style_context().add_class("atencao")
+                card.pack_start(rotulo("<b>Leia antes</b>", markup=True), False, False, 0)
+                for a in e["atencao"]:
+                    card.pack_start(rotulo("•  " + a), False, False, 0)
+                lista.pack_start(card, False, False, 0)
+            for titulo, linhas in e["blocos"]:
+                bloco = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                bloco.pack_start(rotulo(f"<b>{esc(titulo)}</b>", markup=True), False, False, 0)
+                for l in linhas:
+                    bloco.pack_start(rotulo(("•  " if len(linhas) > 1 else "") + l, "gu-sub"), False, False, 0)
+                lista.pack_start(bloco, False, False, 0)
+            exp = Gtk.Expander(label="Lista técnica (pacotes e versões)")
+            exp.add(rotulo(texto_simulacao(res), "gu-pacote"))
+            lista.pack_start(exp, False, False, 0)
             s = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
-            s.add(rotulo(texto_simulacao(res), "gu-pacote"))
+            s.add(lista)
             area.pack_start(s, True, True, 0)
+            rodape = Gtk.Box(spacing=8)
+            seguir = None
+            if e["botao"]:
+                seguir = botao(e["botao"], "gu-primario", lambda: escolher(("instalar",)))
+                rodape.pack_end(seguir, False, False, 0)
+            rodape.pack_end(botao("Agora não" if e["botao"] else "Fechar", "gu-secundario",
+                                  lambda: d.response(Gtk.ResponseType.CLOSE)), False, False, 0)
+            area.pack_end(rodape, False, False, 0)
             d.show_all()
+            # o foco inicial caía na lista técnica e rolava a tela, escondendo os avisos do topo
+            (seguir or rodape.get_children()[0]).grab_focus()
+            GLib.idle_add(lambda: s.get_vadjustment().set_value(0) and False)
             d.run()
             d.destroy()
+            self.contar()
+            acao = escolha.get("acao")
+            if not acao:
+                return
+            sel = res["grupos"]
+            altos = [g["nome"] for g in sel if g["risco"] == "alto"]
+            tarefa = (res["apt"], [i[3] for i in res["flatpak"]], [i[3] for i in res["gurim"]], altos)
+            if acao[0] == "instalar":
+                self.registrar("== Conferência\n" + modulo("gurim_simulacao").em_texto(e))
+                self.comecar_instalacao(*tarefa)
+            elif acao[0] in ("repetir", "pular"):
+                if acao[0] == "pular":   # tira os pacotes citados e confere de novo
+                    fora = set(acao[1] if len(acao) > 1 else [])
+                    sel = [{**g, "itens": [i for i in g["itens"] if i[0] not in fora]} for g in sel]
+                    sel = [g for g in sel if g["itens"]]
+                self.simular(sel)
+            else:
+                self.reparar(acao)
 
         def instalar(self):
-            sel = self.selecionados()
-            apt = sorted({i[0] for g in sel if g["id"] not in ("flatpak", "gurim") for i in g["itens"]})
-            if apt:
-                # o apt puxa dependências: confere antes se entraria algo de um grupo desmarcado
-                res = simular_selecao(sel)
-                nomes = {g[0]: g[1] for g in GRUPOS}
-                if res["remover"]:
-                    self.erro("Esta seleção exigiria remover pacotes: " +
-                              ", ".join(i[0] for i in res["remover"]) + ". Desmarque o grupo que causa isso.")
-                    return
-                fora = res["fora"]
-                if fora and not self.confirmar(
-                        "A seleção puxa itens de grupos desmarcados",
-                        "Por dependência, também seriam atualizados itens de: " +
-                        ", ".join(sorted({nomes[g] for _n, g in fora})) + ".\n\n" +
-                        ", ".join(n for n, _g in fora[:40]) + ("…" if len(fora) > 40 else "")):
-                    return
-            altos = [g["nome"] for g in sel if g["risco"] == "alto"]
-            if altos and not self.confirmar(
-                    "Atualizar itens de risco alto?",
-                    "Selecionados: " + ", ".join(altos) + ".\n\nSe algo der errado depois de reiniciar, "
-                    "o kernel anterior continua no menu do GRUB e o Gurim avisa o que precisa ser refeito.",
-                    "Atualizar mesmo assim"):
-                return
-            flatpaks = [i[3] for g in sel if g["id"] == "flatpak" for i in g["itens"]]
-            gurim = [i[3] for g in sel if g["id"] == "gurim" for i in g["itens"]]
-            self.comecar_instalacao(apt, flatpaks, gurim, altos)
+            self.simular()   # sempre confere e explica antes; quem confirma é a pessoa, naquela tela
 
         def comecar_instalacao(self, apt, flatpaks, gurim, altos):
+            self.trabalhando = True
             self.ultima = (apt, flatpaks, gurim, altos)   # o reparo tenta esta mesma seleção de novo
             self.ocupado("Preparando…")
             self.progresso.set_fraction(0)
@@ -1436,6 +1576,8 @@ def janela():
                     continue
                 if linha.startswith("gurim-reparo:"):
                     GLib.idle_add(self.status.set_text, "Consertando: " + linha.split(":", 1)[1].strip()[:110])
+                elif linha.startswith("gurim-snapshot:"):
+                    GLib.idle_add(self.status.set_text, "Snapshot: " + linha.split(":", 1)[1].strip()[:110])
                 elif linha.startswith("gurim-limpeza:"):
                     GLib.idle_add(self.status.set_text, "Limpando: " + linha.split(":", 1)[1].strip()[:110])
                 saida.append(linha)
@@ -1507,6 +1649,8 @@ def janela():
             GLib.idle_add(self.terminou, erros, altos)
 
         def terminou(self, erros, altos):
+            self.trabalhando = False
+            self.voltar_a_mostrar()
             self.progresso.hide()
             if erros:
                 self.janela_reparo(erros, diagnosticar(self.registro_tentativa))
@@ -1533,10 +1677,10 @@ def janela():
             for m in ("start", "end", "top", "bottom"):
                 getattr(area, "set_margin_" + m)(18)
             area.pack_start(rotulo("REPARO", "gu-rotulo"), False, False, 0)
-            area.pack_start(rotulo("A atualização não foi concluída", "gu-titulo"), False, False, 0)
+            area.pack_start(rotulo("Vamos resolver", "gu-titulo"), False, False, 0)
             if "gurim-reparo:" in self.registro_tentativa:
-                area.pack_start(rotulo("O Gurim já tentou consertar sozinho uma vez (terminar o que ficou pela "
-                                       "metade e instalar de novo). Falta escolher o que fazer:", "gu-sub"),
+                area.pack_start(rotulo("O Gurim já tentou consertar sozinho o que era seguro. Falta você "
+                                       "escolher o que fazer:", "gu-sub"),
                                 False, False, 0)
             escolha = {}
 
@@ -1544,22 +1688,7 @@ def janela():
                 escolha["acao"] = acao
                 d.response(Gtk.ResponseType.OK)
             for p in problemas:
-                card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-                card.get_style_context().add_class("gu-card")
-                card.get_style_context().add_class("perigo")
-                card.pack_start(rotulo(f"<b>{esc(p['titulo'])}</b>", markup=True), False, False, 0)
-                card.pack_start(rotulo(p["texto"], "gu-sub"), False, False, 0)
-                if p["pacotes"]:
-                    card.pack_start(rotulo(" ".join(p["pacotes"]), "gu-pacote"), False, False, 0)
-                botoes = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, column_spacing=8, row_spacing=8,
-                                     max_children_per_line=3)
-                for i, (texto, acao) in enumerate(p["acoes"]):
-                    if acao[0] == "pular" and not acao[1:]:
-                        acao = ("pular", p["pacotes"])
-                    botoes.add(botao(texto, "gu-primario" if i == 0 else "gu-secundario",
-                                     lambda a=acao: escolher(a)))
-                card.pack_start(botoes, False, False, 0)
-                area.pack_start(card, False, False, 0)
+                area.pack_start(self.cartao_problema(p, escolher=escolher), False, False, 0)
             if not problemas:
                 area.pack_start(rotulo("\n".join(erros), "gu-pacote"), False, False, 0)
                 botoes = Gtk.Box(spacing=8)
@@ -1585,7 +1714,23 @@ def janela():
             if acao[0] == "registro":
                 self.abas.set_current_page(self.registro_indice)
                 return
+            if acao[0] == "aba":
+                for i in range(self.abas.get_n_pages()):
+                    if self.abas.get_tab_label_text(self.abas.get_nth_page(i)) == acao[1]:
+                        self.abas.set_current_page(i)
+                return
+            if acao[0] == "abrir":
+                try:
+                    subprocess.Popen(["systemsettings", {"rede": "kcm_networkmanagement", "data": "kcm_clock"}[acao[1]]],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                except OSError:
+                    self.erro("Não deu para abrir as Configurações do sistema.")
+                return
+            if acao[0] == "procurar":
+                self.procurar(True)
+                return
             if acao[0] == "pular":
+                ultima = ultima if ultima and ultima[0] != "sistema" else None
                 fora = set(acao[1] if len(acao) > 1 else [])
                 if ultima and fora:
                     apt, flatpaks, gurim, altos = ultima
@@ -1597,7 +1742,7 @@ def janela():
                 return
             if acao[0] == "repetir":
                 if ultima:
-                    self.comecar_instalacao(*ultima)
+                    self.refazer(ultima)
                 return
             _r, tipo, pacotes = acao
             if tipo == "sobrescrever" and not self.confirmar(
@@ -1605,6 +1750,12 @@ def janela():
                     "Use só quando os dois pacotes são versões do mesmo programa ou um substitui o outro. "
                     "Pacotes: " + ", ".join(pacotes), "Substituir"):
                 return
+            if tipo == "aceitar-mudanca" and not self.confirmar(
+                    "Aceitar a mudança do repositório?",
+                    "Só aceite se você conhece esse repositório e esperava a mudança. A aba Registro mostra o nome dele.",
+                    "Aceitar"):
+                return
+            self.trabalhando = True
             self.ocupado("Reparando…")
             self.progresso.set_fraction(0)
             self.progresso.show()
@@ -1616,17 +1767,30 @@ def janela():
                 GLib.idle_add(self.reparo_terminou, codigo, saida, ultima)
             threading.Thread(target=tarefa, daemon=True).start()
 
+        def refazer(self, ultima):
+            if ultima[0] == "sistema":
+                self.rodar_sistema(ultima[1])
+            else:
+                self.comecar_instalacao(*ultima)
+
         def reparo_terminou(self, codigo, saida, ultima):
+            self.trabalhando = False
+            self.voltar_a_mostrar()
             self.progresso.hide()
             if codigo == 0:
                 if ultima:
                     self.status.set_text("Reparo concluído. Instalando a seleção de novo…")
-                    self.comecar_instalacao(*ultima)
+                    self.refazer(ultima)
                 else:
                     self.status.set_text("Reparo concluído.")
                     self.procurar(False)
                 return
             self.registro_tentativa = saida
+            falou = [l.split(":", 1)[1].strip() for l in saida.splitlines() if l.startswith("gurim-erro:")]
+            if falou:   # o conserto explicou por que não deu: mostra isso, não um palpite
+                self.erro(falou[-1][0].upper() + falou[-1][1:] + ".")
+                self.procurar(False)
+                return
             self.janela_reparo(["O reparo também falhou."], diagnosticar(saida))
 
         def erro(self, texto):
@@ -1669,6 +1833,9 @@ def janela():
             self.progresso.show()
             self.abas.set_current_page(0)
             self.registrar(f"== gurim-atualizar-sistema {' '.join(args)}")
+            self.trabalhando = True
+            self.ultima = ("sistema", args)
+            self.registro_tentativa = ""
             self.painel_sistema(args)
             threading.Thread(target=self.tarefa_sistema, args=(args,), daemon=True).start()
 
@@ -1679,8 +1846,9 @@ def janela():
             iso = args[:1] in (["--iso"], ["--ota"])
             self.sis_ota = args[:1] == ["--ota"]
             self.sis_lista = ETAPAS_OTA if self.sis_ota else ETAPAS_ISO
-            titulo = {"--desfazer": "Voltando para a versão anterior", "--limpar": "Apagando as cópias antigas",
+            titulo = {"--desfazer": "Voltando para a versão anterior", "--restaurar": "Restaurando o snapshot", "--limpar": "Apagando as cópias antigas",
                       "--reinstalar": "Reinstalando o que faltou",
+                      "--resgatar": "Trazendo de volta o que ficou na versão anterior",
                       "--ota": "Voltando para a versão estável" if "estavel" in args else "Baixando e instalando a versão nova"}
             c.pack_start(rotulo("VERSÃO DO SISTEMA", "gu-rotulo"), False, False, 0)
             c.pack_start(rotulo(titulo.get(args[0], "Instalando a versão nova") if args else "Versão do sistema",
@@ -1752,7 +1920,9 @@ def janela():
             self.sis_detalhe.set_text(("✓ " if ok else "✗ ") + texto)
 
         def perguntar(self, texto, evento):
-            self.resposta = self.confirmar("Confirme", texto, "Sim, continuar")
+            self.voltar_a_mostrar()
+            titulo, _s, resto = texto.replace("\\n", "\n").partition("\n")
+            self.resposta = self.confirmar(titulo if resto else "Confirme", (resto or titulo).strip(), "Sim, continuar")
             evento.set()
 
         def tarefa_sistema(self, args):
@@ -1797,6 +1967,9 @@ def janela():
                         GLib.idle_add(self.sis_copia, frac, f"Copiando o sistema novo: {m.group(1)}%  ({linha.split()[0]})")
                         continue   # porcentagem do rsync: só a barra, não enche o registro
                     self.registrar(linha)
+                    self.registro_tentativa += linha + "\n"
+                    if linha.startswith("gurim-disco:"):
+                        continue
                     if not linha.startswith("==> "):
                         GLib.idle_add(self.sis_detalhe.set_text, linha.strip()[:200])
                     if linha.startswith("==> "):
@@ -1817,6 +1990,8 @@ def janela():
             GLib.idle_add(self.sistema_terminou, codigo, erro, fim)
 
         def sistema_terminou(self, codigo, erro, fim):
+            self.trabalhando = False
+            self.voltar_a_mostrar()
             self.progresso.hide()
             self.btn_versao.set_sensitive(True)
             self.contar()
@@ -1828,7 +2003,12 @@ def janela():
             self.sis_fim(not codigo, (erro or "Não concluído. Veja a aba Registro.") if codigo else (fim or "Concluído."))
             if codigo:
                 self.status.set_text("Não concluído. Veja a aba Registro.")
-                self.erro(erro or "Veja a aba Registro para os detalhes.")
+                achados = [] if erro and erro.startswith("cancelado") else \
+                    [p for p in diagnosticar(self.registro_tentativa) if p["id"] != "desconhecido"]
+                if achados:
+                    self.janela_reparo([erro or ""], achados)
+                else:
+                    self.erro(erro or "Veja a aba Registro para os detalhes.")
                 return
             self.status.set_text(fim or "Concluído.")
             d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.INFO,
@@ -1854,6 +2034,8 @@ def janela():
 if __name__ == "__main__":
     if "--verificar" in sys.argv:
         verificar_em_segundo_plano()
+    elif "--simular" in sys.argv:
+        simular_terminal()
     elif "--listar" in sys.argv:
         listar()
     elif "--instalar" in sys.argv or "--instalar-tudo" in sys.argv:

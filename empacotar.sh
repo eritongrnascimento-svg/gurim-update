@@ -30,7 +30,7 @@ Version: $V
 Architecture: all
 Maintainer: Gurim OS <contato@gurimos.cloud>
 Depends: gurim-archive-keyring, python3, python3-gi, gir1.2-gtk-3.0, python3-cairo, pkexec | policykit-1, rsync, gpgv, apt, debconf, ca-certificates, dpkg-repack
-Recommends: gir1.2-gtklayershell-0.1, flatpak, gir1.2-flatpak-1.0, kdialog, btrfs-progs, libnotify-bin, squashfs-tools
+Recommends: gurim-comum, gir1.2-gtklayershell-0.1, flatpak, gir1.2-flatpak-1.0, kdialog, btrfs-progs, libnotify-bin, squashfs-tools
 Section: admin
 Priority: optional
 Homepage: https://github.com/eritongrnascimento-svg/gurim-update
@@ -88,6 +88,7 @@ if [ "$1" = configure ] && [ -d /run/systemd/system ] && ! systemd-detect-virt -
         systemctl start --no-block gurim-teclado.service || true
     fi
     systemctl start gurim-update-auto.timer || true
+    systemctl restart --no-block gurim-snapshots.service || true
 fi
 POST
 chmod 755 "$D/DEBIAN/postinst"

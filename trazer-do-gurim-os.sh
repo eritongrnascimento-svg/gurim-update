@@ -16,19 +16,25 @@ for f in usr/libexec/gurim-update-auto usr/lib/systemd/system/gurim-update-auto.
          usr/lib/systemd/user/gurim-update-novidades.timer \
          usr/libexec/gurim-update-inicializacao usr/lib/systemd/system/gurim-kernels-limpeza.service \
          usr/lib/systemd/system/gurim-kernels-limpeza.timer usr/libexec/gurim-ota-baixar \
+         usr/libexec/gurim-update-snapshots usr/lib/systemd/system/gurim-snapshots.service \
          usr/share/gurim/ota/chave-ota.gpg etc/gurim/ota.conf; do
     install -D -m "$( [[ $f == usr/*bin/* || $f == usr/libexec/* ]] && echo 755 || echo 644 )" "$S/$f" "raiz/$f"
 done
+# originais de /etc de cada versão publicada: dizem o que a pessoa mudou
+for f in "$S"/usr/share/gurim/update/originais/*.gz; do install -D -m 644 "$f" "raiz/usr/share/gurim/update/originais/${f##*/}"; done
 install -D -m 644 "$OS/sistema-live/usr/lib/gurim/calamares/efi" raiz/usr/lib/gurim-update/gurim-ota-efi
 mkdir -p raiz/usr/lib/systemd/system/timers.target.wants
 ln -sf ../gurim-update-auto.timer raiz/usr/lib/systemd/system/timers.target.wants/
+# lista de snapshots ao ligar o computador
+mkdir -p raiz/usr/lib/systemd/system/multi-user.target.wants
+ln -sf ../gurim-snapshots.service raiz/usr/lib/systemd/system/multi-user.target.wants/
 # avisos ligados para todos ao instalar (sem script de instalação: o link vai no próprio pacote)
 mkdir -p raiz/usr/lib/systemd/user/timers.target.wants
 ln -sf ../gurim-update-avisar.timer raiz/usr/lib/systemd/user/timers.target.wants/gurim-update-avisar.timer
 ln -sf ../gurim-update-novidades.timer raiz/usr/lib/systemd/user/timers.target.wants/gurim-update-novidades.timer
 install -D -m 644 "$S/usr/lib/gurim/gurim_aparencia.py" raiz/usr/lib/gurim-update/gurim_aparencia.py
 install -D -m 644 "$S/usr/lib/gurim/gurim_motor.py" raiz/usr/lib/gurim-update/gurim_motor.py
-for m in gurim_fontes gurim_fontes_aba gurim_drivers gurim_drivers_aba gurim_limpeza_aba gurim_ota gurim_recovery_ota; do
+for m in gurim_desfoque gurim_fontes gurim_fontes_aba gurim_drivers gurim_drivers_aba gurim_limpeza_aba gurim_snapshots_aba gurim_saude gurim_reparo gurim_simulacao gurim_ota gurim_recovery_ota gurim_preservar; do
     install -D -m 644 "$S/usr/lib/gurim/$m.py" "raiz/usr/lib/gurim-update/$m.py"
 done
 install -D -m 644 "$S/usr/share/icons/hicolor/scalable/apps/gurim-update.svg" raiz/usr/share/icons/hicolor/scalable/apps/gurim-update.svg

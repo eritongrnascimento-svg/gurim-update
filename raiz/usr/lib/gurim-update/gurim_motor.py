@@ -157,6 +157,11 @@ def aplicar(janela, css_do_app=""):
     _ = escuro()
     _carregar()
     _vigiar()
+    try:   # cantos redondos e fundo escolhido valem para todo app que usa as cores do Gurim
+        import gurim_aparencia
+        gurim_aparencia.ligar_moldura()
+    except Exception:
+        pass
     if css_do_app:
         prov = Gtk.CssProvider()
         prov.load_from_data(css_do_app.encode() if isinstance(css_do_app, str) else css_do_app)

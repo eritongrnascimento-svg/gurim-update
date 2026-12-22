@@ -1,3 +1,35 @@
+## Gurim Update 1.6.0
+
+- **Conserta sozinho e tenta de novo.** Download estragado, lista velha, relógio errado, instalação pela metade e outras
+  falhas comuns são consertadas sem você fazer nada. O que depende de você vira uma explicação simples com botões.
+- **Confere os discos antes de mexer.** Disco em modo somente leitura, cheio, protegido ou com erro é avisado antes. Se não
+  houver erro no disco, um botão confere e libera a gravação.
+- **Recupera o registro de programas** estragado por queda de energia, usando a cópia boa mais nova.
+- **“O que vai mudar” sempre aparece antes de instalar**, em português simples: quanto baixa, se precisa reiniciar e se
+  está tudo certo para começar.
+- **Snapshots do sistema.** Na aba nova você cria, vê, restaura e apaga cópias do sistema, uma a uma. Sua pasta pessoal
+  não entra e não muda.
+- **Um snapshot antes de cada atualização.** Em Btrfs vem ligado e é instantâneo. Em EXT4 é uma cópia que leva alguns
+  minutos, então só fica automático se você ligar.
+- **Restaurar não apaga nada.** O sistema que estava em uso fica guardado, e dá para voltar a ele.
+- **Nada sai sozinho.** Snapshot só é apagado quando você manda, ou se você escolher um limite de automáticos.
+- **Drivers:** a instalação não pode remover nenhum pacote que não esteja no plano mostrado antes.
+
+## Gurim Update 1.5.7
+
+- **Trocar de versão não perde mais configurações**. Tudo que você criou ou mudou em `/etc` vem junto (WireGuard,
+  OpenVPN, Samba, variáveis de ambiente e o que mais houver), e também tarefas agendadas, bancos de dados, sites em
+  `/var/www`, pastas criadas na raiz do disco e o histórico de instalações. Antes só vinha uma lista fixa de pastas.
+- **Seus programas continuam instalados**. O que saiu da ISO (Firefox, Kate...) não é mais retirado de quem já tinha.
+- **Trazer de volta o que ficou na versão anterior**. Para quem já trocou de versão: em "Versão do sistema", o Gurim
+  mostra o que ficou na cópia antiga e traz de volta, sem trocar o que você já refez.
+- **Aviso antes de apagar as cópias antigas** quando ainda há algo seu que só existe nelas.
+- **Nada seu é apagado sem perguntar**. A limpeza depois de atualizar não tira mais programas nem configurações. Pelo
+  pendrive, as cópias do sistema anterior ficam. Cancelar uma troca preparada não apaga mais a cópia anterior.
+- **Atualização interrompida**. Se faltar energia no meio, é só tentar de novo: o Gurim continua com as suas
+  configurações originais.
+- **Disco com problema**. Se o disco estiver somente leitura, a troca de versão para antes de mexer no sistema.
+
 ## Gurim Update 1.5.6
 
 - **Listas APT:** verifica o resultado da atualização do PackageKit e avisa quando a operação termina com falha, mesmo sem exceção do D-Bus. A consulta de atualizações continua usando os índices locais e informa a idade disponível.
