@@ -283,8 +283,11 @@ if [[ $1 == --apt ]]; then
     for tentativa in 1 2 3; do
         # a saída vai para a janela e para o registro que o catálogo lê; o código é o do apt
         : >"$REG"
-        { instalar "$@"; echo "$?" >"$REG.codigo"; } 2>&1 3>&1 | (trap '' PIPE; exec tee -a --output-error=warn "$REG")
-        codigo=$(cat "$REG.codigo" 2>/dev/null || echo 1); rm -f "$REG.codigo"
+        # quem manda é o fim do apt: um serviço que o pacote ligou pode segurar a saída aberta para sempre
+        exec 5> >(trap '' PIPE; exec tee -a --output-error=warn "$REG" 5>&- 3>&-); copia=$!
+        codigo=0; instalar "$@" >&5 2>&1 3>&5 5>&- || codigo=$?
+        exec 5>&-
+        for _ in {1..30}; do kill -0 "$copia" 2>/dev/null || break; sleep 0.1; done
         conferir_banco || exit 1
         if [[ $codigo == 0 ]] && conferir_inicializacao 2>&1; then
             ((tentativa == 1)) || reparo "consertado: a tentativa $tentativa deu certo"

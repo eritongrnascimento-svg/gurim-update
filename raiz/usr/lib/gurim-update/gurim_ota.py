@@ -5,10 +5,14 @@ canais.json é conferido pela assinatura (gpgv), pela validade e contra volta no
 (gurim_recovery_ota); o manifesto de cada versão é conferido pelo SHA-256 que está no índice assinado;
 cada arquivo baixado é conferido pelo SHA-256 do manifesto. Nada é usado antes de conferido.
 
+Dois servidores: o principal e a reserva. As duas listas são lidas juntas e vale a mais nova; no empate, a do
+principal. No download, o arquivo que falhar em um servidor continua no outro, do ponto em que parou.
+
 Formatos do canal:
   {"versao", "nome", "manifesto", "manifesto_sha256", ...}   árvore da ISO, arquivo por arquivo
   {"versao", "iso": {"url", "tamanho", "sha256"}}              só a ISO inteira
 """
+import errno
 import hashlib
 import json
 import os
@@ -16,6 +20,7 @@ import re
 import shutil
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, build_opener
@@ -30,6 +35,7 @@ _CHAVE_JUNTO = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__
 if not os.path.isfile(CHAVE) and os.path.isfile(_CHAVE_JUNTO):
     CHAVE = _CHAVE_JUNTO
 BASE_PADRAO = "https://dl.gurimos.cloud/gurim"
+RESERVA_PADRAO = "https://dl1.gurimos.cloud/gurim"
 # Da árvore da ISO, só o que o gurim-atualizar-sistema usa (o menu de boot da ISO não precisa vir)
 PASTAS_DA_ATUALIZACAO = ("casper/", "pool/", "dists/", ".disk/")
 # O driver NVIDIA da mídia (~580 MB) só serve para quem tem placa NVIDIA
@@ -41,19 +47,45 @@ class ErroOta(Exception):
     pass
 
 
-def base():
+def servidores():
+    """Endereços na ordem de uso. Quem trocou o "base" no ota.conf só recebe a reserva que ele mesmo escrever."""
+    conf = {}
     try:
         with open(CONF, encoding="utf-8") as f:
             for ln in f:
                 k, _, v = ln.strip().partition("=")
-                if k.strip() == "base" and v.strip():
-                    b = v.strip().rstrip("/")
-                    if urlsplit(b).scheme != "https":
-                        raise ErroOta("O endereço do servidor de atualização precisa usar HTTPS.")
-                    return b
+                if k.strip() in ("base", "reserva"):
+                    conf[k.strip()] = v.strip().rstrip("/")
     except OSError:
         pass
-    return BASE_PADRAO
+    principal = conf.get("base") or BASE_PADRAO
+    reserva = conf.get("reserva", RESERVA_PADRAO if principal == BASE_PADRAO else "")
+    lista = [principal] + ([reserva] if reserva and reserva != principal else [])
+    if any(urlsplit(b).scheme != "https" for b in lista):
+        raise ErroOta("O endereço do servidor de atualização precisa usar HTTPS.")
+    return lista
+
+
+class Fontes:
+    """Os servidores de um download: usa um até ele falhar e então passa para o próximo."""
+
+    def __init__(self, bases):
+        self.bases = list(bases)
+
+    @property
+    def atual(self):
+        return self.bases[0]
+
+    def trocar(self):
+        self.bases.append(self.bases.pop(0))
+
+
+def _fontes(url_base=None):
+    bases = [url_base] if url_base else servidores()
+    return Fontes(sorted(bases, key=lambda b: b != _da_lista))     # começa pelo servidor que deu a lista em uso
+
+
+_da_lista = None
 
 
 def configurado():
@@ -76,25 +108,47 @@ def versao_instalada(os_release="/usr/lib/os-release"):
     return ""
 
 
-def ler_canais(estado=None, trabalho=None, url_base=None):
-    """Índice conferido. estado: pasta persistente (root) que recusa índice mais velho que o já aceito."""
-    b = url_base or base()
-    trabalho = Path(trabalho or tempfile.gettempdir())
-    trabalho.mkdir(parents=True, exist_ok=True)
+def _ler_lista(b, trabalho):
+    """Uma lista conferida pela assinatura e pela validade: (conteúdo, bytes)."""
     try:
         indice = V.baixar(b + "/canais.json", 256 * 1024)
         assinatura = V.baixar(b + "/canais.json.asc", 32 * 1024)
         conteudo = V.verificar(indice, assinatura, Path(CHAVE), trabalho)
-        if estado:
-            V.proteger_indice(conteudo, indice, Path(estado))
-        else:
-            agora = V.datetime.now(V.UTC)
-            if V.datetime.fromisoformat(conteudo["expira"]) <= agora:
-                raise ErroOta("A lista de versões do servidor está vencida.")
+        if V.datetime.fromisoformat(conteudo["expira"]) <= V.datetime.now(V.UTC):
+            raise ErroOta("A lista de versões do servidor está vencida.")
+        return conteudo, indice
     except V.subprocess.CalledProcessError:
         raise ErroOta("A assinatura da lista de versões não confere. Nada foi baixado.")
     except (OSError, ValueError, KeyError, TypeError, V.subprocess.TimeoutExpired) as e:
         raise ErroOta(f"Não deu para ler o servidor de atualização: {e}")
+
+
+def ler_canais(estado=None, trabalho=None, url_base=None):
+    """A lista conferida mais nova entre os servidores. Só falha se nenhum tiver uma lista válida.
+    estado: pasta persistente (root) que recusa lista mais velha que a já aceita."""
+    global _da_lista
+    bases = [url_base] if url_base else servidores()
+    trabalho = Path(trabalho or tempfile.gettempdir())
+    trabalho.mkdir(parents=True, exist_ok=True)
+
+    def ler(b):
+        try:
+            return _ler_lista(b, trabalho), None
+        except ErroOta as e:
+            return None, e
+    with ThreadPoolExecutor(len(bases)) as ex:
+        respostas = list(ex.map(ler, bases))
+    boas = [(lista, b) for (lista, _), b in zip(respostas, bases) if lista]
+    if not boas:
+        raise respostas[0][1]
+    # max() fica com a primeira no empate: o principal
+    (conteudo, indice), b = max(boas, key=lambda x: V.datetime.fromisoformat(x[0][0]["gerado"]))
+    if estado:
+        try:
+            V.proteger_indice(conteudo, indice, Path(estado))
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            raise ErroOta(f"Não deu para ler o servidor de atualização: {e}")
+    _da_lista = b
     return conteudo
 
 
@@ -135,13 +189,22 @@ def _abrir(url, inicio=0):
 
 
 def baixar_manifesto(entrada, trabalho, url_base=None):
-    b = url_base or base()
+    fontes = url_base if isinstance(url_base, Fontes) else _fontes(url_base)
     rel = entrada.get("manifesto")
     if not caminho_seguro(rel or ""):
         raise ErroOta("Caminho do manifesto inválido.")
-    dados = V.baixar(f"{b}/{rel}", LIMITE_MANIFESTO)
-    if hashlib.sha256(dados).hexdigest() != entrada.get("manifesto_sha256"):
-        raise ErroOta("O manifesto da versão não confere com a lista assinada.")
+    erro = None
+    for _ in list(fontes.bases):
+        try:
+            dados = V.baixar(f"{fontes.atual}/{rel}", LIMITE_MANIFESTO)
+            if hashlib.sha256(dados).hexdigest() == entrada.get("manifesto_sha256"):
+                break
+            erro = erro or ErroOta("O manifesto da versão não confere com a lista assinada.")
+        except (OSError, ValueError) as e:
+            erro = erro or ErroOta(f"Não deu para baixar o manifesto da versão: {e}")
+        fontes.trocar()
+    else:
+        raise erro
     m = json.loads(dados, object_pairs_hook=V.objeto_sem_repeticao)
     if m.get("versao") != entrada.get("versao"):
         raise ErroOta("O manifesto é de outra versão.")
@@ -183,9 +246,10 @@ def _sha256_arquivo(caminho):
     return _soma(caminho).hexdigest()
 
 
-def _baixar_arquivo(url, destino, tamanho, sha, progresso, feito_antes, total):
+def _baixar_arquivo(fontes, rel, destino, tamanho, sha, progresso, feito_antes, total):
     """Baixa com retomada (.parte) e confere o SHA-256 enquanto grava: não relê o arquivo no fim.
-    O que já estava no disco é lido uma vez, para entrar na soma. progresso(bytes_feitos_no_total)."""
+    O que já estava no disco é lido uma vez, para entrar na soma. progresso(bytes_feitos_no_total).
+    Falhou em um servidor: a tentativa seguinte é no outro, e ele segue sendo usado para os próximos arquivos."""
     destino = Path(destino)
     parte = destino.with_name(destino.name + ".parte")
     marca = destino.with_name(destino.name + ".conferido")
@@ -196,6 +260,7 @@ def _baixar_arquivo(url, destino, tamanho, sha, progresso, feito_antes, total):
         return
     destino.parent.mkdir(parents=True, exist_ok=True)
     repetiu_hash = False
+    ruins = set()                   # servidores que mandaram conteúdo errado
     for tentativa in range(5):
         inicio = parte.stat().st_size if parte.exists() else 0
         if inicio > tamanho:
@@ -204,7 +269,7 @@ def _baixar_arquivo(url, destino, tamanho, sha, progresso, feito_antes, total):
         try:
             soma = _soma(parte) if inicio else hashlib.sha256()
             if inicio < tamanho:
-                with _abrir(url, inicio) as r:
+                with _abrir(f"{fontes.atual}/{rel}", inicio) as r:
                     if inicio and r.status != 206:      # servidor ignorou o Range: começa de novo
                         inicio = 0
                         soma = hashlib.sha256()
@@ -235,14 +300,18 @@ def _baixar_arquivo(url, destino, tamanho, sha, progresso, feito_antes, total):
             marca.write_text(sha + "\n")
             return
         except (OSError, ErroOta) as e:
-            if tentativa == 4 or "não confere" in str(e) or "maior que" in str(e):
+            if "não confere" in str(e) or "maior que" in str(e):
+                ruins.add(fontes.atual)
+                parte.unlink(missing_ok=True)
+            if tentativa == 4 or ruins >= set(fontes.bases) or getattr(e, "errno", None) == errno.ENOSPC:
                 raise ErroOta(str(e)) from e
-            time.sleep(2 * (tentativa + 1))
+            fontes.trocar()
+            time.sleep(1 if len(fontes.bases) > 1 else 2 * (tentativa + 1))
 
 
 def baixar_versao(entrada, destino, trabalho, progresso=lambda feito, total, texto: None, url_base=None):
     """Baixa e confere a versão do canal. Devolve ("midia", pasta) ou ("iso", arquivo)."""
-    b = url_base or base()
+    fontes = _fontes(url_base)
     destino = Path(destino)
     destino.mkdir(parents=True, exist_ok=True)
     if "iso" in entrada:
@@ -252,11 +321,11 @@ def baixar_versao(entrada, destino, trabalho, progresso=lambda feito, total, tex
         total = int(iso["tamanho"])
         _espaco(destino, total)
         arq = destino / Path(iso["url"]).name
-        _baixar_arquivo(f"{b}/{iso['url']}", arq, total, iso["sha256"],
+        _baixar_arquivo(fontes, iso["url"], arq, total, iso["sha256"],
                         lambda f: progresso(f, total, "Baixando a ISO"), 0, total)
         progresso(total, total, "ISO conferida")
         return "iso", str(arq)
-    m = baixar_manifesto(entrada, trabalho, b)
+    m = baixar_manifesto(entrada, trabalho, fontes)
     arqs = arquivos_da_atualizacao(m)
     if not any(a["caminho"] == "casper/filesystem.squashfs" for a in arqs):
         raise ErroOta("A versão do servidor não tem o sistema (casper/filesystem.squashfs).")
@@ -274,13 +343,13 @@ def baixar_versao(entrada, destino, trabalho, progresso=lambda feito, total, tex
         if item.is_symlink() or not (item.is_dir() or (item.is_file() and rel in permitidos)):
             raise ErroOta(f"Arquivo fora do manifesto no cache: {rel}")
     _espaco(arvore, total)
-    raiz_v = f"{b}/{os.path.dirname(entrada['manifesto'])}/arvore"
+    raiz_v = f"{os.path.dirname(entrada['manifesto'])}/arvore"
     feito = 0
     for a in arqs:
         nome = os.path.basename(a["caminho"])
         # O manifesto contém nomes literais, inclusive o % de versões Debian.
         caminho_url = quote(a["caminho"], safe="/+")
-        _baixar_arquivo(f"{raiz_v}/{caminho_url}", arvore / a["caminho"], a["tamanho"], a["sha256"],
+        _baixar_arquivo(fontes, f"{raiz_v}/{caminho_url}", arvore / a["caminho"], a["tamanho"], a["sha256"],
                         lambda f, n=nome: progresso(f, total, f"Baixando {n}"), feito, total)
         feito += a["tamanho"]
         progresso(feito, total, f"Conferido {nome}")

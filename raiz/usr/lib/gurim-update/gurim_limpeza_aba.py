@@ -3,6 +3,7 @@ downloads de atualizações, runtimes Flatpak sem uso, registros antigos, tempor
 travamento. Lê pelo ajudante em modo "plano" (sem senha) e limpa pelo ajudante root (pkexec), com uma
 senha. Guarda aqui também a opção "Limpar o sistema depois de cada atualização" (ligada por padrão)."""
 import json
+import gurim_processo  # noqa: E402
 import os
 import subprocess
 import threading
@@ -196,9 +197,9 @@ class AbaLimpeza(Gtk.ScrolledWindow):
 
         def tarefa():
             p = subprocess.Popen(["pkexec", self.ajudante, "lote", *sel], stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
             res = {}
-            for linha in p.stdout:
+            for linha in gurim_processo.linhas(p):
                 self.janela.registrar(linha)
                 if linha.startswith("gurim-limpeza:"):
                     GLib.idle_add(self.janela.status.set_text, linha.split(":", 1)[1].strip()[:120])

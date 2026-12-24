@@ -4,6 +4,7 @@ A lista vem de /run/gurim-snapshots.json, que o ajudante root refaz a cada mudan
 pede senha. Criar, apagar e mudar opções passam pelo ajudante (pkexec); restaurar passa pelo gurim-atualizar-sistema,
 que pergunta de novo e cuida do GRUB. Nada é apagado sem a pessoa pedir ou escolher um limite."""
 import json
+import gurim_processo  # noqa: E402
 import subprocess
 import threading
 import time
@@ -161,9 +162,8 @@ class AbaSnapshots(Gtk.Box):
         def tarefa():
             erro, codigo = "", 1
             try:
-                p = subprocess.Popen(["pkexec", self.ajudante, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                     text=True, encoding="utf-8", errors="replace")
-                for linha in p.stdout:
+                p = subprocess.Popen(["pkexec", self.ajudante, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+                for linha in gurim_processo.linhas(p):
                     self.janela.registrar(linha)
                     fala = linha.split(":", 1)[1].strip() if linha.startswith("gurim-snapshot:") else ""
                     if fala.startswith("erro:"):

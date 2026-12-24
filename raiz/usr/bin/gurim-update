@@ -37,7 +37,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSAO = "1.6.1"
+VERSAO = "1.6.2"
 # Instalado (.deb ou Gurim OS): tudo em /usr. Portátil (AppImage ou executável): tudo ao lado deste arquivo,
 # em <pasta>/usr; as partes que rodam como root vão para ~/.cache, porque o root não lê dentro do AppImage.
 RAIZ_APP = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -221,8 +221,11 @@ def apt_atualizar_listas():
 def flatpak_atualizacoes():
     if not shutil.which("flatpak"):
         return []
-    r = subprocess.run(["flatpak", "remote-ls", "--updates", "--columns=name,application,version"],
-                       capture_output=True, text=True)
+    try:
+        r = subprocess.run(["flatpak", "remote-ls", "--updates", "--columns=name,application,version"],
+                           capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return []      # o servidor do Flatpak não respondeu: o resto das atualizações segue
     itens = []
     for linha in r.stdout.splitlines():
         partes = (linha.split("\t") + ["", "", ""])[:3]
@@ -641,6 +644,14 @@ def texto_simulacao(res):
     return "\n".join(linhas)
 
 
+# O APT conta de 0 a 100 duas vezes, baixando e depois instalando: metade da barra para cada uma, sem voltar ao zero.
+LINHA_APT = re.compile(r"^(pmstatus|dlstatus):[^:]*:([\d.]+):(.*)")
+
+
+def fracao_apt(m):
+    return (0.5 if m.group(1) == "pmstatus" else 0.0) + min(100.0, float(m.group(2))) / 200
+
+
 # ------------------------------------------------------------------ reparo de atualizações que falharam
 # O ajudante root já conserta sozinho o que é seguro e tenta de novo; o que sobra é reconhecido aqui pelo registro
 # da tentativa, com o mesmo catálogo (gurim_reparo.py), e vira uma explicação com botões.
@@ -750,13 +761,13 @@ def instalar_terminal(nomes):
     erros = []
 
     def ajudante(args):
-        p = subprocess.Popen(["pkexec", AJUDANTE, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             text=True, encoding="utf-8", errors="replace")
+        p = subprocess.Popen(["pkexec", AJUDANTE, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT)
         ultimas = []
-        for linha in p.stdout:
-            m = re.match(r"^(?:pmstatus|dlstatus):[^:]*:([\d.]+):(.*)", linha)
+        for linha in modulo("gurim_processo").linhas(p):
+            m = LINHA_APT.match(linha)
             if m:
-                falar(base + float(m.group(1)) * peso / 100, m.group(2).strip()[:100])
+                falar(base + fracao_apt(m) * peso, m.group(3).strip()[:100])
             elif linha.strip():
                 ultimas.append(linha.strip())
         return p.wait(), ultimas
@@ -776,10 +787,15 @@ def instalar_terminal(nomes):
                          ["senha não informada"])
         base += peso
     if flatpaks and not erros:
-        falar(base, f"Atualizando {len(flatpaks)} app(s) Flatpak…")
-        r = subprocess.run(["flatpak", "update", "-y", "--noninteractive", *flatpaks], capture_output=True, text=True)
-        if r.returncode:
-            erros.append(r.stderr.strip().splitlines()[-1:] or ["Flatpak falhou"])
+        onde, dito = [0.0], [""]
+
+        def dizer(texto=None, f=None):
+            onde[0], dito[0] = onde[0] if f is None else f, dito[0] if texto is None else texto
+            falar(base + onde[0] * peso, dito[0])
+        falhas = modulo("gurim_processo").atualizar_flatpaks(
+            [(i[3], i[0]) for i in sim["flatpak"]], dizer, lambda f: dizer(f=f))
+        if falhas:
+            erros.append(["Flatpak: " + "; ".join(falhas)])
         base += peso
     if gurim and not erros:
         arquivos = []
@@ -920,6 +936,18 @@ def janela():
             l.get_style_context().add_class(c)
         return l
 
+    def conter(l, linhas=None, largura=0):
+        """Texto fora de uma área com rolagem. O GTK reserva a altura do texto quebrado na menor largura possível, e a
+        janela que cresce não encolhe mais: por isso o limite de linhas (o texto inteiro fica na dica) ou de largura."""
+        if linhas:
+            l.set_lines(linhas)
+            l.set_ellipsize(Pango.EllipsizeMode.END)
+            l.connect("notify::label", lambda l, _p: l.set_tooltip_text(l.get_text() or None))
+        if largura:
+            l.set_width_chars(largura)
+            l.set_max_width_chars(largura)
+        return l
+
     def botao(texto, classe, f):
         b = Gtk.Button(label=texto)
         b.get_style_context().add_class(classe)
@@ -1006,7 +1034,7 @@ def janela():
             self.progresso = Gtk.ProgressBar(no_show_all=True)
             rodape.pack_start(self.progresso, False, False, 0)
             linha = Gtk.Box(spacing=10)
-            self.status = rotulo("", "gu-sub")
+            self.status = conter(rotulo("", "gu-sub"), linhas=2)
             linha.pack_start(self.status, True, True, 0)
             self.btn_versao = Gtk.MenuButton(label="Versão do sistema")
             self.btn_versao.get_style_context().add_class("gu-secundario")
@@ -1490,8 +1518,8 @@ def janela():
             topo.get_style_context().add_class("gu-card")
             topo.get_style_context().add_class({"certo": "certo", "atencao": "atencao"}.get(e["situacao"], "perigo"))
             sinal = {"certo": "✓", "atencao": "!"}.get(e["situacao"], "✗")
-            topo.pack_start(rotulo(f"{sinal}  {e['titulo']}", "gu-titulo"), False, False, 0)
-            topo.pack_start(rotulo(e["frase"], "gu-sub"), False, False, 0)
+            topo.pack_start(conter(rotulo(f"{sinal}  {e['titulo']}", "gu-titulo"), largura=30), False, False, 0)
+            topo.pack_start(conter(rotulo(e["frase"], "gu-sub"), largura=60), False, False, 0)
             area.pack_start(topo, False, False, 0)
             lista = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_end=10)
             for p in e["problemas"]:
@@ -1564,15 +1592,15 @@ def janela():
         def rodar_ajudante(self, args, prog=None):
             """Roda o ajudante root com a saída e os erros juntos (lidos numa linha só: um stderr cheio
             não trava mais o app) e devolve (código, texto da saída)."""
-            p = subprocess.Popen(["pkexec", AJUDANTE, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                 text=True, encoding="utf-8", errors="replace")
+            p = subprocess.Popen(["pkexec", AJUDANTE, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT)
             saida = []
-            for linha in p.stdout:
-                m = re.match(r"^(?:pmstatus|dlstatus):[^:]*:([\d.]+):(.*)", linha)
+            for linha in modulo("gurim_processo").linhas(p):
+                m = LINHA_APT.match(linha)
                 if m:
                     if prog:
-                        prog(float(m.group(1)) / 100)
-                    GLib.idle_add(self.status.set_text, m.group(2).strip()[:120])
+                        prog(fracao_apt(m))
+                    GLib.idle_add(self.status.set_text, m.group(3).strip()[:120])
                     continue
                 if linha.startswith("gurim-reparo:"):
                     GLib.idle_add(self.status.set_text, "Consertando: " + linha.split(":", 1)[1].strip()[:110])
@@ -1587,6 +1615,14 @@ def janela():
         def tarefa_instalar(self, apt, flatpaks, gurim, altos):
             erros = []
             self.registro_tentativa = ""
+            try:
+                self.instalar_partes(apt, flatpaks, gurim, erros)
+            except Exception as e:
+                erros.append(f"A atualização parou por um erro inesperado: {e}")
+                self.registrar("== Erro inesperado: " + repr(e))
+            GLib.idle_add(self.terminou, erros, altos)
+
+        def instalar_partes(self, apt, flatpaks, gurim, erros):
             partes = [p for p in (apt, flatpaks, gurim) if p]
             # Limpeza depois de atualizar (padrão ligado, aba Limpeza): vai junto da última chamada root,
             # com a mesma senha. Os apps do Gurim vão depois do apt, então eles levam a limpeza se houver.
@@ -1622,12 +1658,15 @@ def janela():
             if flatpaks:
                 GLib.idle_add(self.status.set_text, f"Atualizando {len(flatpaks)} app(s) Flatpak…")
                 self.registrar(f"== Flatpak: {' '.join(flatpaks)}")
-                r = subprocess.run(["flatpak", "update", "-y", "--noninteractive", *flatpaks],
-                                   capture_output=True, text=True)
-                self.registrar(r.stdout + r.stderr)
-                self.registro_tentativa += r.stdout + r.stderr
-                if r.returncode:
-                    erros.append("Flatpak: " + ((r.stderr.strip().splitlines() or ["falhou"])[-1]))
+                nomes = {i[3]: i[0] for g in (self.lev or {}).get("grupos", []) if g["id"] == "flatpak"
+                         for i in g["itens"]}
+
+                def anotar(texto):
+                    self.registrar(texto)
+                    self.registro_tentativa += texto
+                erros += ["Flatpak: " + e for e in modulo("gurim_processo").atualizar_flatpaks(
+                    [(f, nomes.get(f, f)) for f in flatpaks],
+                    lambda t: GLib.idle_add(self.status.set_text, t), prog, anotar)]
                 base += peso
                 prog(0)
             if gurim:
@@ -1646,7 +1685,6 @@ def janela():
                         erros.append("Apps do Gurim: " + ((saida.strip().splitlines() or ["cancelado"])[-1]))
                 except Exception as e:
                     erros.append(f"Apps do Gurim: {e}")
-            GLib.idle_add(self.terminou, erros, altos)
 
         def terminou(self, erros, altos):
             self.trabalhando = False
@@ -1669,7 +1707,7 @@ def janela():
             self.btn_procurar.set_sensitive(True)
             self.contar()
             d = Gtk.Dialog(title="Reparar a atualização", transient_for=self, modal=True)
-            d.set_default_size(640, -1)
+            d.set_default_size(640, 560 if len(problemas) > 1 else 420)
             d.get_style_context().add_class("gu")
             d.get_style_context().add_class("opaco")
             area = d.get_content_area()
@@ -1679,22 +1717,27 @@ def janela():
             area.pack_start(rotulo("REPARO", "gu-rotulo"), False, False, 0)
             area.pack_start(rotulo("Vamos resolver", "gu-titulo"), False, False, 0)
             if "gurim-reparo:" in self.registro_tentativa:
-                area.pack_start(rotulo("O Gurim já tentou consertar sozinho o que era seguro. Falta você "
-                                       "escolher o que fazer:", "gu-sub"),
+                area.pack_start(conter(rotulo("O Gurim já tentou consertar sozinho o que era seguro. Falta você "
+                                              "escolher o que fazer:", "gu-sub"), largura=60),
                                 False, False, 0)
+            # muitos problemas rolam aqui dentro, em vez de esticar a janela para fora da tela
+            lista = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_end=10)
+            rolagem = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, min_content_height=180)
+            rolagem.add(lista)
+            area.pack_start(rolagem, True, True, 0)
             escolha = {}
 
             def escolher(acao):
                 escolha["acao"] = acao
                 d.response(Gtk.ResponseType.OK)
             for p in problemas:
-                area.pack_start(self.cartao_problema(p, escolher=escolher), False, False, 0)
+                lista.pack_start(self.cartao_problema(p, escolher=escolher), False, False, 0)
             if not problemas:
-                area.pack_start(rotulo("\n".join(erros), "gu-pacote"), False, False, 0)
+                lista.pack_start(rotulo("\n".join(erros), "gu-pacote"), False, False, 0)
                 botoes = Gtk.Box(spacing=8)
                 botoes.pack_start(botao("Tentar de novo", "gu-primario", lambda: escolher(("repetir",))),
                                   False, False, 0)
-                area.pack_start(botoes, False, False, 0)
+                lista.pack_start(botoes, False, False, 0)
             rodape = Gtk.Box(spacing=8)
             rodape.pack_start(botao("Ver o registro completo", "gu-secundario",
                                     lambda: escolher(("registro",))), False, False, 0)
