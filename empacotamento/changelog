@@ -1,3 +1,11 @@
+gurim-update (1.6.3) stable; urgency=medium
+
+  * Install libreoffice-kf6 once, on Plasma systems that already have the APT
+    LibreOffice, so its menus show up in the global menu. Only new packages of
+    the installed version; nothing is upgraded, replaced or removed.
+
+ -- Gurim OS <contato@gurimos.cloud>  Fri, 25 Dec 2026 12:00:00 -0300
+
 gurim-update (1.6.2) stable; urgency=medium
 
   * Stop waiting for output held open by services that packages start; the

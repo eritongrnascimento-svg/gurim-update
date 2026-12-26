@@ -719,7 +719,7 @@ preparar_motor() {
     local lib=$ORIGEM/lib/gurim-update
     [[ -f $lib/gurim-ota-efi ]] || lib=$ORIGEM/lib/gurim
     local f
-    for f in bin/gurim-update libexec/gurim-update-auto libexec/gurim-update-inicializacao; do
+    for f in bin/gurim-update libexec/gurim-update-auto libexec/gurim-update-complementos libexec/gurim-update-inicializacao; do
         install -Dm755 "$ORIGEM/$f" "$FERR/motor/$f"
     done
     for f in lib/systemd/system/gurim-update-auto.{service,timer}; do

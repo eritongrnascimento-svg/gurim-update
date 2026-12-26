@@ -7,7 +7,7 @@ OS=${1:-"../../Gurim OS"}
 S=$OS/sistema
 [[ -f $S/usr/bin/gurim-update ]] || { echo "Gurim OS não encontrado em $OS" >&2; exit 1; }
 rm -rf raiz
-for f in usr/libexec/gurim-update-auto usr/lib/systemd/system/gurim-update-auto.timer usr/lib/systemd/system/gurim-update-auto.service usr/bin/gurim-update usr/sbin/gurim-atualizar-sistema usr/libexec/gurim-update-instalar \
+for f in usr/libexec/gurim-update-auto usr/libexec/gurim-update-complementos usr/lib/systemd/system/gurim-update-auto.timer usr/lib/systemd/system/gurim-update-auto.service usr/bin/gurim-update usr/sbin/gurim-atualizar-sistema usr/libexec/gurim-update-instalar \
          usr/libexec/gurim-update-fontes usr/libexec/gurim-update-drivers usr/libexec/gurim-update-limpeza \
          usr/share/gurim/update/apps.json usr/share/applications/gurim-update.desktop \
          usr/share/polkit-1/actions/io.github.gurim.update.policy usr/libexec/gurim-update-avisar \
@@ -34,7 +34,7 @@ ln -sf ../gurim-update-avisar.timer raiz/usr/lib/systemd/user/timers.target.want
 ln -sf ../gurim-update-novidades.timer raiz/usr/lib/systemd/user/timers.target.wants/gurim-update-novidades.timer
 install -D -m 644 "$S/usr/lib/gurim/gurim_aparencia.py" raiz/usr/lib/gurim-update/gurim_aparencia.py
 install -D -m 644 "$S/usr/lib/gurim/gurim_motor.py" raiz/usr/lib/gurim-update/gurim_motor.py
-for m in gurim_desfoque gurim_fontes gurim_fontes_aba gurim_drivers gurim_drivers_aba gurim_limpeza_aba gurim_snapshots_aba gurim_saude gurim_reparo gurim_simulacao gurim_ota gurim_recovery_ota gurim_preservar; do
+for m in gurim_desfoque gurim_fontes gurim_fontes_aba gurim_drivers gurim_drivers_aba gurim_limpeza_aba gurim_snapshots_aba gurim_processo gurim_saude gurim_reparo gurim_simulacao gurim_ota gurim_recovery_ota gurim_preservar; do
     install -D -m 644 "$S/usr/lib/gurim/$m.py" "raiz/usr/lib/gurim-update/$m.py"
 done
 install -D -m 644 "$S/usr/share/icons/hicolor/scalable/apps/gurim-update.svg" raiz/usr/share/icons/hicolor/scalable/apps/gurim-update.svg

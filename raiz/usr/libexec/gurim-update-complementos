@@ -1,0 +1,30 @@
+#!/bin/bash
+# Módulo KDE do LibreOffice. O apt instala o LibreOffice com a interface GTK, que no Wayland não entrega os menus ao
+# menu global. Com o libreoffice-kf6 os menus aparecem. Só entra em quem já tem o LibreOffice do apt e usa o Plasma.
+# Instala apenas pacotes novos: se o apt fosse atualizar, trocar ou remover qualquer outro, não faz nada.
+# Feito uma vez só: quem remover o módulo depois não o recebe de novo.
+set -euo pipefail
+export LC_ALL=C DEBIAN_FRONTEND=noninteractive PATH=/usr/sbin:/usr/bin:/sbin:/bin
+feito=/var/lib/gurim-update/libreoffice-kf6
+[[ ! -e /etc/gurim/update-auto-desligado && ! -e $feito ]] || exit 0
+instalado() { [[ $(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null) == installed ]]; }
+instalado dpkg || { echo "Registro do dpkg danificado. Módulo adiado."; exit 1; }
+instalado libreoffice-core && instalado plasma-workspace || exit 0
+marcar() { install -d -m 755 "${feito%/*}"; : >"$feito"; }
+if instalado libreoffice-kf6; then marcar; exit 0; fi
+[[ -z $(apt-mark showhold libreoffice-kf6 libreoffice-qt6 libreoffice-core) ]] || exit 0
+[[ -z $(dpkg --audit) ]] || { echo "Pacotes pendentes. Módulo adiado."; exit 1; }
+# a mesma versão do LibreOffice instalado: outra obrigaria a atualizá-lo aqui
+versao=$(dpkg-query -W -f='${Version}' libreoffice-core)
+alvo="libreoffice-kf6=$versao"
+op=(-o DPkg::Lock::Timeout=120 -o Acquire::Retries=2 --no-remove --no-install-recommends)
+plano=$(apt-get "${op[@]}" -s install "$alvo" 2>/dev/null) ||
+    { echo "O módulo $versao não está disponível agora. Fica para depois."; exit 0; }
+# "Inst nome [antiga] (nova)": com [antiga] é troca de versão
+awk '/^(Remv|Purg) / || (/^Inst / && $3 ~ /^\[/) {exit 1} $1 == "Inst" && $2 == "libreoffice-kf6" {n++}
+     END {if (n != 1) exit 1}' <<<"$plano" ||
+    { echo "O módulo mudaria outros pacotes. Fica para depois."; exit 0; }
+apt-get "${op[@]}" -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold install "$alvo" </dev/null
+instalado libreoffice-kf6
+marcar
+echo "Módulo KDE do LibreOffice $versao instalado."

@@ -37,7 +37,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSAO = "1.6.2"
+VERSAO = "1.6.3"
 # Instalado (.deb ou Gurim OS): tudo em /usr. Portátil (AppImage ou executável): tudo ao lado deste arquivo,
 # em <pasta>/usr; as partes que rodam como root vão para ~/.cache, porque o root não lê dentro do AppImage.
 RAIZ_APP = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -1109,7 +1109,7 @@ def janela():
                 caixa.pack_start(dica, False, False, 0)
             if os.path.isfile("/usr/lib/systemd/system/gurim-update-auto.timer"):
                 linha = Gtk.Box(spacing=12)
-                linha.pack_start(rotulo("Atualizar só o Gurim Update automaticamente"), True, True, 0)
+                linha.pack_start(rotulo("Automático: Gurim Update e menus do LibreOffice"), True, True, 0)
                 auto = Gtk.Switch(active=not os.path.exists("/etc/gurim/update-auto-desligado"))
                 auto.connect("state-set", self.mudar_auto)
                 linha.pack_end(auto, False, False, 0)

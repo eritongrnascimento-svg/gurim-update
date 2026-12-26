@@ -1,9 +1,10 @@
 # Gurim Update
 
 Atualizações do [Gurim OS](https://github.com/eritongrnascimento-svg/gurim-os) com o risco de cada uma:
-sistema (APT), Plasma, apps Flatpak e apps do Gurim (repositório APT assinado). Nunca instala sozinho e nunca
-remove pacotes. Também instala uma versão nova do Gurim OS a partir da ISO, sem formatar (no Btrfs, o
-sistema anterior fica guardado e dá para voltar).
+sistema (APT), Plasma, apps Flatpak e apps do Gurim (repositório APT assinado). Nunca remove pacotes.
+Sozinho, só atualiza a si mesmo e completa o LibreOffice do APT com o módulo do Plasma, para os menus aparecerem no
+menu global. Os dois se desligam na janela, no botão do sino. Também instala uma versão nova do Gurim OS a partir da
+ISO, sem formatar (no Btrfs, o sistema anterior fica guardado e dá para voltar).
 
 ## Instalar
 
