@@ -1,3 +1,13 @@
+## Gurim Update 1.6.2
+
+- **As atualizações terminam.** O Gurim Update não fica mais esperando para sempre depois que tudo já foi instalado.
+- **Flatpak com andamento.** A barra mostra qual aplicativo está sendo atualizado e a porcentagem.
+- **Um Flatpak com problema não trava os outros.** Se um parar de responder, ele fica para depois e a janela avisa.
+- **A barra não volta mais ao zero** entre baixar e instalar.
+- **Preparado para um servidor de reserva.** Quando ele entrar no ar, a versão nova do sistema poderá vir dele se o
+  principal cair, continuando de onde o download parou.
+- **A janela não cresce mais na altura** quando o texto do andamento é comprido.
+
 ## Gurim Update 1.6.1
 
 - **Trocar de versão ficou bem mais rápido.** O sistema novo é copiado com todos os núcleos do processador.

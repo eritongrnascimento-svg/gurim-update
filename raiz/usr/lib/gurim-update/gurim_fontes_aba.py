@@ -2,6 +2,7 @@
 no lugar do mintsources. Lê pelo gurim_fontes; grava pelo ajudante root (pkexec), num lote só,
 com uma senha. Usa as classes de estilo do Gurim Update (gu-card, gu-titulo...)."""
 import json
+import gurim_processo  # noqa: E402
 import os
 import re
 import subprocess
@@ -378,9 +379,9 @@ class AbaFontes(Gtk.ScrolledWindow):
         def tarefa():
             self.janela.registrar("== Fontes: " + texto)
             p = subprocess.Popen(["pkexec", self.ajudante, "lote", caminho], stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, text=True)
+                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
             saida = []
-            for linha in p.stdout:
+            for linha in gurim_processo.linhas(p):
                 saida.append(linha)
                 self.janela.registrar(linha)
             codigo = p.wait()

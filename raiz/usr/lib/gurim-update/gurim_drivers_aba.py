@@ -4,6 +4,7 @@ anterior), no lugar do mintdrivers. Lê pelo gurim_drivers; toda
 mudança passa antes pela simulação (o ajudante em modo "plano", sem senha) e só depois vai ao
 ajudante root (pkexec), com uma senha. Usa as classes de estilo do Gurim Update (gu-card...)."""
 import json
+import gurim_processo  # noqa: E402
 import os
 import subprocess
 import tempfile
@@ -337,9 +338,9 @@ class AbaDrivers(Gtk.ScrolledWindow):
         def tarefa():
             self.janela.registrar("== Drivers: " + titulo)
             p = subprocess.Popen(["pkexec", self.ajudante, "lote", caminho], stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, text=True)
+                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
             saida = []
-            for linha in p.stdout:
+            for linha in gurim_processo.linhas(p):
                 saida.append(linha)
                 self.janela.registrar(linha)
             codigo = p.wait()
@@ -512,9 +513,9 @@ class AbaKernels(AbaDrivers):
         def tarefa():
             self.janela.registrar("== Kernels: " + titulo)
             p = subprocess.Popen(["pkexec", self.ajudante_inicio, "aplicar", caminho], stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, text=True)
+                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
             saida = []
-            for linha in p.stdout:
+            for linha in gurim_processo.linhas(p):
                 saida.append(linha)
                 self.janela.registrar(linha)
             codigo = p.wait()
