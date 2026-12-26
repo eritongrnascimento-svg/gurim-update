@@ -1,3 +1,9 @@
+## Gurim Update 1.6.3
+
+- **Menus do LibreOffice no menu global.** Quem tem o LibreOffice instalado pelo APT recebe sozinho o módulo dele para o
+  Plasma, e os menus voltam a aparecer. Nada é removido nem trocado. Não vale para a versão do Flathub.
+- **Só acontece uma vez.** Se você remover o módulo, ele não volta.
+
 ## Gurim Update 1.6.2
 
 - **As atualizações terminam.** O Gurim Update não fica mais esperando para sempre depois que tudo já foi instalado.

@@ -1,10 +1,11 @@
 [Unit]
-Description=Atualizar somente o Gurim Update
+Description=Atualizar o Gurim Update e completar o LibreOffice
 After=network-online.target
 ConditionPathExists=!/etc/gurim/update-auto-desligado
 
 [Service]
 Type=oneshot
 ExecStart=/usr/libexec/gurim-update-auto
+ExecStart=/usr/libexec/gurim-update-complementos
 TimeoutStartSec=infinity
 Nice=10
